@@ -34,6 +34,10 @@ Options (all optional):
   `{auth_provider, Module, Reason}` rather than fail per request.
   `barrel_mcp_auth_bearer` requires an `audience`, and accepts
   `audience => any` only with a `verifier` fun
+- `scope`: serve entries registered as `{Scope, Name}` alongside shared
+  entries. A scoped entry takes precedence over a shared one with the
+  same name. Omit this option to serve only shared entries. Requires
+  barrel_mcp 4.9.0. An invalid scope raises `{invalid_scope, Scope}`
 - `session_enabled`: use `Mcp-Session-Id` sessions (default `true`)
 - `allowed_origins`: `any | [binary()]` (default `any`)
 - `allow_missing_origin`: accept requests with no `Origin`
@@ -66,6 +70,7 @@ middleware after it.
 
 -type opts() :: #{
     auth => map(),
+    scope => barrel_mcp_registry:scope(),
     session_enabled => boolean(),
     allowed_origins => any | [binary()],
     allow_missing_origin => boolean(),
@@ -113,6 +118,7 @@ handler(Opts) ->
 
 -spec engine_config(opts()) -> barrel_mcp_http_engine:config().
 engine_config(Opts) ->
+    ScopeConfig = scope_config(Opts),
     SessionEnabled = maps:get(session_enabled, Opts, true),
     _ =
         case SessionEnabled of
@@ -130,7 +136,7 @@ engine_config(Opts) ->
     AuthConfig = barrel_mcp_http_engine:inject_resource_metadata_url(
         AuthConfig0, ResourceMetadata
     ),
-    Config = #{
+    Config = ScopeConfig#{
         mode => stream,
         auth_config => AuthConfig,
         session_enabled => SessionEnabled,
@@ -148,6 +154,15 @@ engine_config(Opts) ->
         undefined -> Config;
         Ms -> Config#{sse_keepalive_ms => Ms}
     end.
+
+-spec scope_config(opts()) -> #{scope => barrel_mcp_registry:scope()}.
+scope_config(#{scope := Scope}) ->
+    case barrel_mcp_registry:valid_scope(Scope) of
+        true -> #{scope => Scope};
+        false -> error({invalid_scope, Scope})
+    end;
+scope_config(#{}) ->
+    #{}.
 
 -spec serve(
     livery_req:req(), barrel_mcp_http_engine:config(), livery_engine_bridge:limits()

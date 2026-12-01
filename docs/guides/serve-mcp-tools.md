@@ -48,7 +48,7 @@ echo(#{<<"value">> := V}) -> <<"echo: ", V/binary>>.
 fetch it for you. Add it to your own `rebar.config`:
 
 ```erlang
-{deps, [livery, {barrel_mcp, "~> 4.5.0"}]}.
+{deps, [livery, {barrel_mcp, "~> 4.9.0"}]}.
 ```
 
 Then list it in your `.app.src` so the registry is ready once your
@@ -58,12 +58,31 @@ release boots:
 {applications, [kernel, stdlib, livery, barrel_mcp]}
 ```
 
+## Serve different tools at two endpoints
+
+Give each mount a fixed scope. For example, register a tool for the
+support endpoint and mount it alongside the shared endpoint.
+
+```erlang
+ok = barrel_mcp:reg_tool({support, <<"ticket">>}, my_tools, ticket, #{}),
+Router = livery_router:nest(
+    <<"/support">>, livery_mcp:router(#{scope => support}), livery_mcp:router()
+).
+```
+
+Clients at `/support/mcp` can list and call `ticket`. Clients at `/mcp`
+see the shared entries. If you also register a shared `<<"ticket">>`,
+each endpoint calls its own implementation. Resources, resource
+templates and prompts follow the same rule. A session opened on one
+scope belongs to that scope.
+
 ## Options
 
 `handler/1` accepts a map:
 
 | Key | Default | Meaning |
 |---|---|---|
+| `scope` | shared entries only | A binary or an atom other than `undefined`. An invalid value raises `{invalid_scope, Scope}` when the handler is built |
 | `session_enabled` | `true` | Use `Mcp-Session-Id` sessions |
 | `auth` | none | A `barrel_mcp` auth provider config |
 | `allowed_origins` | `any` | `any` or a list of allowed `Origin`s |
@@ -124,12 +143,12 @@ model:
 
 ## Decide what each caller sees
 
-Your auth provider can choose, for each caller, what appears in list
-responses and which subscriptions are allowed. Export these optional `barrel_mcp_auth` callbacks from your
+Your auth provider can choose which entries a caller can list or use
+and which subscriptions are allowed. Export these optional `barrel_mcp_auth` callbacks from your
 provider module (or the module behind `barrel_mcp_auth_custom`):
 
 ```erlang
-%% tools/list, resources/list, resources/templates/list, prompts/list
+%% Lists and direct tool calls, resource reads and prompt requests
 visible(tool, {<<"admin_", _/binary>>, _Handler}, AuthInfo, _State) ->
     lists:member(<<"admin">>, maps:get(scopes, AuthInfo, []));
 visible(_Kind, _Entry, _AuthInfo, _State) ->
@@ -140,9 +159,11 @@ authorize_subscribe(AuthInfo, Uri, _State) ->
     is_owner(AuthInfo, Uri).
 ```
 
-Hiding an entry only leaves it out of the list: your handlers still
-have to check calls and reads. A refused subscription gets the same error
-as a missing resource.
+With barrel_mcp 4.9, a direct request for a hidden entry gets the same
+answer as a request for an unknown name. If your application deliberately
+allows calls by name to entries hidden from lists, set
+`call_visibility => list_only` in the `auth` map. A refused subscription
+gets the same error as a missing resource.
 
 ## Keep long tasks across restarts
 

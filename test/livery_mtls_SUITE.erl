@@ -275,9 +275,8 @@ decode(Body) ->
     end.
 
 fetch_h2(Port, ClientOpts, Extra) ->
-    process_flag(trap_exit, true),
     Opts = #{transport => ssl, ssl_opts => ssl_client_opts(ClientOpts)},
-    case catch h2:connect("127.0.0.1", Port, Opts) of
+    case h2:connect("127.0.0.1", Port, Opts) of
         {ok, Conn} ->
             try h2:request(Conn, <<"GET">>, <<"/">>, [{<<"host">>, <<"localhost">>} | Extra]) of
                 {ok, StreamId} -> collect_h2(Conn, StreamId, <<>>);
@@ -288,9 +287,7 @@ fetch_h2(Port, ClientOpts, Extra) ->
                 catch h2:close(Conn)
             end;
         {error, _} = Error ->
-            Error;
-        {'EXIT', Reason} ->
-            {error, Reason}
+            Error
     end.
 
 collect_h2(Conn, StreamId, Acc) ->
@@ -304,9 +301,7 @@ collect_h2(Conn, StreamId, Acc) ->
         {h2, Conn, {stream_reset, StreamId, Reason}} ->
             {error, Reason};
         {h2, Conn, _Other} ->
-            collect_h2(Conn, StreamId, Acc);
-        {'EXIT', Conn, Reason} ->
-            {error, Reason}
+            collect_h2(Conn, StreamId, Acc)
     after 5000 ->
         {error, timeout}
     end.

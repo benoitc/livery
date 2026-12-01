@@ -456,26 +456,15 @@ connect(h1, Port) ->
         5000
     );
 connect(h2, Port) ->
-    case h2:connect("127.0.0.1", Port, #{transport => tcp}) of
-        {ok, Conn} ->
-            %% h2:connect returns before the preface/SETTINGS exchange
-            %% finishes; wait for the readiness signal so the first
-            %% request is not raced under concurrent connects.
-            receive
-                {h2, Conn, connected} -> ok
-            after 5000 -> ok
-            end,
-            {ok, Conn};
-        Error ->
-            Error
-    end;
+    h2:connect("127.0.0.1", Port, #{transport => tcp});
 connect(h3, Port) ->
     quic_h3:connect(<<"localhost">>, Port, #{verify => verify_none, sync => true}).
 
 close(h1, Sock) ->
     gen_tcp:close(Sock);
 close(h2, Conn) ->
-    h2:close(Conn);
+    catch h2:close(Conn),
+    ok;
 close(h3, Conn) ->
     catch quic_h3:close(Conn),
     ok.
@@ -486,9 +475,11 @@ do_request(h1, Sock) ->
         Error -> Error
     end;
 do_request(h2, Conn) ->
-    case h2:request(Conn, <<"GET">>, <<"/">>, [{<<"host">>, <<"bench">>}]) of
+    try h2:request(Conn, <<"GET">>, <<"/">>, [{<<"host">>, <<"bench">>}]) of
         {ok, StreamId} -> await_h2(Conn, StreamId);
         Error -> Error
+    catch
+        exit:{Reason, {gen_statem, call, _}} -> {error, Reason}
     end;
 do_request(h3, Conn) ->
     Headers = [
@@ -508,6 +499,7 @@ await_h2(Conn, StreamId) ->
         {h2, Conn, {trailers, StreamId, _}} -> ok;
         {h2, Conn, {data, StreamId, _, false}} -> await_h2(Conn, StreamId);
         {h2, Conn, {response, StreamId, _, _}} -> await_h2(Conn, StreamId);
+        {h2, Conn, {closed, Reason}} -> {error, Reason};
         {h2, Conn, _Other} -> await_h2(Conn, StreamId)
     after 5000 ->
         {error, timeout}

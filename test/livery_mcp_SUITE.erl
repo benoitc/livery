@@ -21,6 +21,8 @@
     initialize_returns_session/1,
     tools_list_returns_registered_tool/1,
     tools_call_runs_tool/1,
+    scoped_mounts/1,
+    invalid_scope/1,
     disconnect_mid_reply_is_quiet/1,
     modern_cancel_stops_the_tool/1,
     get_stream_ends_when_client_leaves/1,
@@ -30,7 +32,7 @@
 ]).
 
 %% Tool callbacks (registered in init_per_suite).
--export([echo_tool/1, slow_tool/1, waiting_tool/2]).
+-export([echo_tool/1, slow_tool/1, scoped_tool/1, waiting_tool/2]).
 
 %% logger handler callback (used by disconnect_mid_reply_is_quiet).
 -export([log/2]).
@@ -43,6 +45,8 @@ all() ->
         initialize_returns_session,
         tools_list_returns_registered_tool,
         tools_call_runs_tool,
+        scoped_mounts,
+        invalid_scope,
         disconnect_mid_reply_is_quiet,
         modern_cancel_stops_the_tool,
         get_stream_ends_when_client_leaves,
@@ -178,6 +182,79 @@ tools_call_runs_tool(Config) ->
     ],
     Joined = iolist_to_binary(Texts),
     ?assertNotEqual(nomatch, binary:match(Joined, <<"echo: hi">>)).
+
+%% Two mounted endpoints share the registry and the HTTP listener.
+scoped_mounts(_Config) ->
+    Alpha = <<"alpha">>,
+    Shared = livery_mcp:router(),
+    Router = livery_router:nest(
+        <<"/alpha">>,
+        livery_mcp:router(#{scope => Alpha}),
+        livery_router:nest(<<"/beta">>, livery_mcp:router(#{scope => beta}), Shared)
+    ),
+    ScopedEcho = {Alpha, <<"echo">>},
+    OnlyAlpha = {Alpha, <<"only_alpha">>},
+    ok = barrel_mcp:reg_tools([
+        {ScopedEcho, ?MODULE, scoped_tool, #{owner => self()}},
+        {OnlyAlpha, ?MODULE, scoped_tool, #{owner => self()}}
+    ]),
+    {ok, Service} = livery:start_service(#{http => #{port => 0}, router => Router}),
+    try
+        #{h1 := [Port | _]} = livery:which_listeners(Service),
+        Base = <<"http://127.0.0.1:", (integer_to_binary(Port))/binary>>,
+        Url = <<Base/binary, "/alpha/mcp">>,
+        Sid = open_session(Url),
+        ?assert(lists:member(<<"only_alpha">>, tool_names(Url, Sid))),
+        ?assertEqual(<<"alpha">>, call_echo(Url, Sid)),
+        lists:foreach(
+            fun(Path) ->
+                Other = <<Base/binary, Path/binary>>,
+                OtherSid = open_session(Other),
+                ?assertNot(lists:member(<<"only_alpha">>, tool_names(Other, OtherSid))),
+                ?assertEqual(<<"echo: default">>, call_echo(Other, OtherSid)),
+                ?assertMatch({404, _, _}, rpc_post(Other, Sid, tools_list_request()))
+            end,
+            [<<"/beta/mcp">>, <<"/mcp">>]
+        )
+    after
+        livery:stop_service(Service),
+        barrel_mcp:unreg_tools([ScopedEcho, OnlyAlpha], self())
+    end.
+
+scoped_tool(_Args) ->
+    <<"alpha">>.
+
+invalid_scope(_Config) ->
+    lists:foreach(
+        fun(Scope) ->
+            ?assertError({invalid_scope, Scope}, livery_mcp:handler(#{scope => Scope}))
+        end,
+        [undefined, 42]
+    ).
+
+open_session(Url) ->
+    {200, Headers, _} = initialize(Url),
+    Sid = session_id(Headers),
+    ?assert(is_binary(Sid)),
+    ok = initialized(Url, Sid),
+    Sid.
+
+tools_list_request() ->
+    #{<<"jsonrpc">> => <<"2.0">>, <<"id">> => 2, <<"method">> => <<"tools/list">>}.
+
+tool_names(Url, Sid) ->
+    #{<<"result">> := #{<<"tools">> := Tools}} = json:decode(post(Url, Sid, tools_list_request())),
+    [Name || #{<<"name">> := Name} <- Tools].
+
+call_echo(Url, Sid) ->
+    Body = post(Url, Sid, #{
+        <<"jsonrpc">> => <<"2.0">>,
+        <<"id">> => 3,
+        <<"method">> => <<"tools/call">>,
+        <<"params">> => #{<<"name">> => <<"echo">>, <<"arguments">> => #{}}
+    }),
+    #{<<"result">> := #{<<"content">> := [#{<<"text">> := Text}]}} = last_sse_event(Body),
+    Text.
 
 %% The client closes before the slow tool's reply is written. The MCP
 %% responder writes into the now-dead connection: that must end the
@@ -417,15 +494,18 @@ initialized(Url, Sid) ->
     ok.
 
 post(Url, Sid, Map) ->
-    Body = json:encode(Map),
-    {ok, 200, _Headers, RespBody} = hackney:request(
+    {200, _, RespBody} = rpc_post(Url, Sid, Map),
+    RespBody.
+
+rpc_post(Url, Sid, Map) ->
+    {ok, Status, Headers, RespBody} = hackney:request(
         post,
         Url,
         with_session(json_headers(), Sid),
-        Body,
+        json:encode(Map),
         [with_body, {recv_timeout, 5000}]
     ),
-    RespBody.
+    {Status, Headers, RespBody}.
 
 json_headers() ->
     [

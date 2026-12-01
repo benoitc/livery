@@ -54,6 +54,7 @@
     health_live/1,
     metrics_export/1,
     oidc_backchannel_logout/1,
+    mcp_scoped_tools/1,
     ipv6_loopback/1
 ]).
 
@@ -92,7 +93,8 @@ groups() ->
         static_file,
         health_live,
         metrics_export,
-        oidc_backchannel_logout
+        oidc_backchannel_logout,
+        mcp_scoped_tools
     ],
     [
         {test_adapter, [parallel], Shared ++ [response_with_trailers]},
@@ -829,6 +831,37 @@ oidc_backchannel_logout(Config) ->
     After = Me(),
     ?assertEqual(401, status(After)),
     ?assertEqual([<<"session=; Path=/; Max-Age=0">>], set_cookies(After)).
+
+mcp_scoped_tools(Config) ->
+    Name = <<"parity_echo">>,
+    ScopedName = {parity, Name},
+    ok = barrel_mcp_registry:wait_for_ready(),
+    ok = barrel_mcp:reg_tool(ScopedName, livery_mcp_SUITE, echo_tool, #{owner => self()}),
+    try
+        Handler = livery_mcp:handler(#{scope => parity, session_enabled => false}),
+        Resp = drive(Config, [], Handler, #{
+            method => <<"POST">>,
+            path => <<"/mcp">>,
+            headers => [
+                {<<"content-type">>, <<"application/json">>},
+                {<<"accept">>, <<"application/json, text/event-stream">>}
+            ],
+            body =>
+                {buffered,
+                    iolist_to_binary(
+                        json:encode(#{
+                            <<"jsonrpc">> => <<"2.0">>,
+                            <<"id">> => 1,
+                            <<"method">> => <<"tools/list">>
+                        })
+                    )}
+        }),
+        ?assertEqual(200, status(Resp)),
+        #{<<"result">> := #{<<"tools">> := Tools}} = json:decode(body(Resp)),
+        ?assert(lists:any(fun(#{<<"name">> := N}) -> N =:= Name end, Tools))
+    after
+        barrel_mcp:unreg_tool(ScopedName, self())
+    end.
 
 set_cookies(#response{headers = Hs}) ->
     [V || {<<"set-cookie">>, V} <- Hs].

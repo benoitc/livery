@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Each MCP endpoint can serve its own tools, resources and prompts. Set
+  `scope` on the handler or router and register entries as `{Scope, Name}`
+  with barrel_mcp 4.9.0. Shared entries are also available, and a scoped
+  entry takes precedence when the names match.
+
+### Changed
+
+- Livery now uses h1 0.14.0, h2 0.19.1, quic 3.3.2, webtransport 0.5.14
+  and hackney 4.12.5. An outbound WebTransport connection over HTTP/2 that
+  closes during setup now returns an error to its caller.
+- Applications serving A2A can use barrel_a2a 0.3.3 alongside barrel_mcp
+  4.9.0. Both engines now require the same HTTP libraries as Livery.
+- With barrel_mcp 4.9.0, the auth provider's `visible/4` check applies to
+  direct tool calls, resource reads and prompt requests as well as lists.
+  Set `call_visibility => list_only` in the MCP auth options if callers
+  should still be able to use hidden entries by name.
+
 ## [0.15.1] - 2026-11-21
 
 Livery now requires h1 0.13.1, the version barrel_mcp 4.7.0 and later

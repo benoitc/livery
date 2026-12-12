@@ -162,15 +162,11 @@ Every adapter takes the same `ip => inet:ip_address()` and
 
 ## The client adapter, its dual
 
-The same idea works outbound. `livery_client_adapter` is the mirror image
-of this behaviour: it does the network work for an outgoing request,
-while the client's layers (timeout, retry, circuit breaker) decide the
-policy above it. The default `livery_client_hackney` covers HTTP/1.1,
-HTTP/2, and HTTP/3. When the target is a pool of replicas, a `balance`
-layer spreads requests across them and `livery_client_discover` finds
-the set of endpoints. See
-[Make outbound HTTP requests](../guides/make-http-requests.md) and
-[Load-balance outbound requests](../guides/load-balance-requests.md).
+The same idea works outbound. `livery_client_adapter` does the network
+work for an outgoing request, while the client's layers (timeout, retry,
+circuit breaker) decide the policy above it. The default,
+`livery_client_hackney`, covers HTTP/1.1, HTTP/2 and HTTP/3. See
+[The outbound client](outbound-client.md).
 
 ## See also
 

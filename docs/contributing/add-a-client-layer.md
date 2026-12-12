@@ -6,6 +6,8 @@ through a stack of layers, then to a transport adapter. A layer is
 same shape as server middleware, with errors as values. Read this page
 when you want to add a layer to the ones Livery ships (timeout, retry,
 circuit breaker, concurrency, load balancing, OAuth).
+[The outbound client](../concepts/outbound-client.md) explains how they
+fit.
 
 ## Write the layer
 

@@ -241,6 +241,9 @@ rebar3 as bench shell                        # Benchmark harness (livery_bench)
 
 ## Architecture
 
+The human version of this map, with the tests for each part, is
+`docs/contributing/code-map.md`.
+
 ### Service runtime
 
 `livery:start_service/1` brings H3 (UDP), H2 (TLS), and H1 (TCP) up

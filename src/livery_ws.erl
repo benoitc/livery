@@ -64,9 +64,9 @@ stream is closed and `terminate/2` receives `Reason` and `State`. To
 answer with an HTTP status instead, such as `403`, decide before
 calling `upgrade/3`.
 
-The handler's `Req` carries `peer => {IpAddress, Port}`, the client
-address from the socket (H1), the h2 connection (H2), or the QUIC
-connection (H3).
+The handler's `Req` is a map with `method`, `path`, `query`,
+`headers` and `peer => {IpAddress, Port}`, the client address from the
+socket (H1), the h2 connection (H2), or the QUIC connection (H3).
 
 Returns a `#livery_resp{}` value:
 

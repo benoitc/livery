@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answered 500 on a stream that was already upgraded, so access logs and
   metrics counted an error. The upgrade is now recorded as such and
   nothing more is sent on the stream.
+- Over HTTP/2 and HTTP/3, a WebSocket handler did not get the query
+  string in its request, as it does over HTTP/1.1. It now does.
 
 ### Changed
 

@@ -395,6 +395,10 @@ ipv6_loopback_available() ->
             false
     end.
 
+%% livery_ws_probe_handler sends `peer:... query:...'.
+probe_peer(Frame) -> hd(binary:split(Frame, <<" ">>)).
+probe_query(Frame) -> lists:last(binary:split(Frame, <<" ">>)).
+
 drain_captured() ->
     receive
         {captured, _} -> drain_captured()
@@ -633,14 +637,18 @@ h1_echoes_subprotocol(Config) ->
 h1_surfaces_peer(Config) ->
     Port = ?config(port, Config),
     Self = self(),
-    {ok, Sess} = ws_client:connect(ws_url(Port), #{
+    Url = iolist_to_binary([
+        <<"ws://127.0.0.1:">>, integer_to_binary(Port), <<"/?room=7">>
+    ]),
+    {ok, Sess} = ws_client:connect(Url, #{
         handler => livery_ws_client_capture,
         handler_opts => #{parent => Self}
     }),
     try
         receive
             {captured, {text, Peer}} ->
-                ?assertMatch(<<"peer:127.0.0.1:", _/binary>>, Peer)
+                ?assertMatch(<<"peer:127.0.0.1:", _/binary>>, Peer),
+                ?assertEqual(<<"query:room=7">>, probe_query(Peer))
         after 15000 ->
             ct:fail(no_peer_frame)
         end
@@ -802,7 +810,7 @@ h2_surfaces_peer(Config) ->
                 {<<":method">>, <<"CONNECT">>},
                 {<<":scheme">>, <<"http">>},
                 {<<":authority">>, <<"localhost">>},
-                {<<":path">>, <<"/ws">>},
+                {<<":path">>, <<"/ws?room=7">>},
                 {<<"sec-websocket-version">>, <<"13">>}
             ],
             #{protocol => <<"websocket">>}
@@ -811,7 +819,8 @@ h2_surfaces_peer(Config) ->
         Parser0 = ws_frame:init_parser(#{role => client}),
         {{text, PeerFrame}, _Parser1} = recv_ws_frame(Conn, StreamId, Parser0),
         ?assertMatch(<<"peer:", _/binary>>, PeerFrame),
-        ?assertNotEqual(<<"peer:undefined">>, PeerFrame)
+        ?assertEqual(<<"query:room=7">>, probe_query(PeerFrame)),
+        ?assertNotEqual(<<"peer:undefined">>, probe_peer(PeerFrame))
     after
         h2:close(Conn)
     end.
@@ -1019,7 +1028,7 @@ h3_surfaces_peer(Config) ->
                 {<<":protocol">>, <<"websocket">>},
                 {<<":scheme">>, <<"https">>},
                 {<<":authority">>, <<"localhost">>},
-                {<<":path">>, <<"/ws">>},
+                {<<":path">>, <<"/ws?room=7">>},
                 {<<"sec-websocket-version">>, <<"13">>}
             ],
             #{end_stream => false}
@@ -1028,7 +1037,8 @@ h3_surfaces_peer(Config) ->
         Parser0 = ws_frame:init_parser(#{role => client}),
         {{text, PeerFrame}, _Parser1} = recv_ws_frame_h3(Conn, StreamId, Parser0),
         ?assertMatch(<<"peer:", _/binary>>, PeerFrame),
-        ?assertNotEqual(<<"peer:undefined">>, PeerFrame)
+        ?assertEqual(<<"query:room=7">>, probe_query(PeerFrame)),
+        ?assertNotEqual(<<"peer:undefined">>, probe_peer(PeerFrame))
     after
         catch quic_h3:close(Conn)
     end.

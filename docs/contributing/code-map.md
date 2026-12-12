@@ -129,7 +129,7 @@ security issue.
 
 The middleware model turned around: layers around an adapter. Execution
 enters at `livery_client:request/4`. Read
-[Make outbound HTTP requests](../guides/make-http-requests.md).
+[The outbound client](../concepts/outbound-client.md).
 
 | Modules | Tests |
 |---|---|

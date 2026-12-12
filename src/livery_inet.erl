@@ -6,31 +6,30 @@ Every listener takes the same two options to choose the address it
 binds to (see the guide "How to bind to a specific address or IPv6").
 An adapter whose wire library wants socket options calls this module to
 turn them into the `[inet6 | {ip, Address}]` list that `gen_tcp`, `ssl`
-or QUIC take. `livery_h3` uses it, and so can an adapter you write.
+or QUIC take. `livery_h3` and `livery_h1h2` use it, and so can an
+adapter you write.
 """.
 
 -export([socket_addr_opts/1]).
 
 -doc """
-Build inet listen options from the `ip'/`inet6' keys of a listen-opts map.
+Build inet listen options from the `ip` and `inet6` keys of a listen-opts
+map, for `gen_tcp`, `ssl` or quic's `extra_socket_opts`.
 
-An IPv6 `ip' tuple (an 8-tuple) or `inet6 => true' selects the `inet6'
-family; `ip' sets the bind address. Returns a list suitable for the
-`gen_tcp'/`ssl' listen options or quic's `extra_socket_opts'. Returns
-`[]' when neither key is set, so callers fall back to default binding.
+An `ip` decides the family: an IPv6 address (an 8-tuple) gives
+`[inet6, {ip, Addr}]`, an IPv4 one gives `[{ip, Addr}]`, and `inet6` is
+then ignored. Without `ip`, `inet6 => true` gives `[inet6]` (the IPv6
+wildcard) and anything else gives `[]`, so the wire library binds its
+default address.
 """.
 -spec socket_addr_opts(map()) -> [inet6 | {ip, inet:ip_address()}].
 socket_addr_opts(Opts) ->
-    IP = maps:get(ip, Opts, undefined),
-    Family =
-        case {IP, maps:get(inet6, Opts, false)} of
-            {{_, _, _, _, _, _, _, _}, _} -> [inet6];
-            {_, true} -> [inet6];
-            _ -> []
-        end,
-    Addr =
-        case IP of
-            undefined -> [];
-            _ -> [{ip, IP}]
-        end,
-    Family ++ Addr.
+    case maps:find(ip, Opts) of
+        {ok, IP} when tuple_size(IP) =:= 8 -> [inet6, {ip, IP}];
+        {ok, IP} -> [{ip, IP}];
+        error -> inet6_opt(maps:get(inet6, Opts, false))
+    end.
+
+-spec inet6_opt(boolean()) -> [inet6].
+inet6_opt(true) -> [inet6];
+inet6_opt(false) -> [].

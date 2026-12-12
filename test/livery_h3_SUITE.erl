@@ -23,6 +23,7 @@
 
 -export([
     text_response/1,
+    ipv4_ip_with_inet6_flag/1,
     emit_reset_no_disconnect/1,
     large_body_backpressure/1,
     json_response/1,
@@ -54,6 +55,7 @@
 all() ->
     [
         text_response,
+        ipv4_ip_with_inet6_flag,
         emit_reset_no_disconnect,
         large_body_backpressure,
         json_response,
@@ -248,6 +250,13 @@ text_response(Config) ->
         header(<<"content-type">>, Headers)
     ).
 
+%% An explicit IPv4 address decides the family even with `inet6 => true',
+%% as on the other listeners: the listener starts and serves.
+ipv4_ip_with_inet6_flag(Config) ->
+    {Status, _Headers, Body, _} = get(Config, <<"/">>),
+    ?assertEqual(200, Status),
+    ?assertEqual(<<"hello">>, Body).
+
 json_response(Config) ->
     {Status, Headers, Body, _} = get(Config, <<"/">>),
     ?assertEqual(200, Status),
@@ -377,6 +386,7 @@ assert_no_cancel() ->
 opts_for(body_too_large_no_disconnect) -> #{max_body => 8};
 opts_for(oversize_upload_delivers_413) -> #{max_body => 8};
 opts_for(oversize_open_upload_delivers_413) -> #{max_body => 8};
+opts_for(ipv4_ip_with_inet6_flag) -> #{ip => {127, 0, 0, 1}, inet6 => true};
 opts_for(_TC) -> #{}.
 
 stack_for(_TC) -> [].
@@ -448,7 +458,7 @@ handler_for(early_hints_interim) ->
         ),
         livery_resp:text(200, <<"hinted">>)
     end;
-handler_for(text_response) ->
+handler_for(TC) when TC =:= text_response; TC =:= ipv4_ip_with_inet6_flag ->
     fun(_R) -> livery_resp:text(200, <<"hello">>) end;
 handler_for(json_response) ->
     fun(_R) -> livery_resp:json(200, <<"{\"ok\":true}">>) end;

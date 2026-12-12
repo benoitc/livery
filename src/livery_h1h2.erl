@@ -384,7 +384,7 @@ ssl_listen_opts(Cert, Key, Opts) ->
                     %% h2 over TLS requires 1.2 or better (RFC 9113 s9.2).
                     {versions, ['tlsv1.2', 'tlsv1.3']},
                     {verify, Verify}
-                ] ++ auth_opts(Verify, CACerts) ++ addr_opts(Opts),
+                ] ++ auth_opts(Verify, CACerts) ++ livery_inet:socket_addr_opts(Opts),
             {ok, merge(Base, maps:get(ssl_opts, Opts, []))}
     end.
 
@@ -401,18 +401,6 @@ fold_protocols([], Acc) -> {ok, lists:reverse(Acc)};
 fold_protocols([h2 | Rest], Acc) -> fold_protocols(Rest, [?H2 | Acc]);
 fold_protocols([http1 | Rest], Acc) -> fold_protocols(Rest, [?HTTP1 | Acc]);
 fold_protocols([Other | _], _Acc) -> {error, {unknown_alpn_protocol, Other}}.
-
-%% An IPv6 `ip' tuple selects the inet6 family, as it does on the
-%% dedicated listeners.
-addr_opts(Opts) ->
-    case maps:find(ip, Opts) of
-        {ok, IP} when tuple_size(IP) =:= 8 -> [inet6, {ip, IP}];
-        {ok, IP} -> [{ip, IP}];
-        error -> inet6_opt(maps:get(inet6, Opts, false))
-    end.
-
-inet6_opt(true) -> [inet6];
-inet6_opt(false) -> [].
 
 merge(Base, User) ->
     lists:foldl(fun replace/2, Base, User).

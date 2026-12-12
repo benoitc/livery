@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-12
+
+Livery moves to erlang_ws 0.6.0 and hackney 4.13.0. A WebSocket handler
+that refuses a connection is no longer answered with a 500, and handlers
+get the query string over every protocol. A new guide covers WebSockets.
+
 ### Added
 
 - A WebSocket guide: routing the upgrade on all three protocols, pushing

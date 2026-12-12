@@ -43,7 +43,10 @@
     h1_echo_text_frame_ipv6/1,
     h1_compressed_echo/1,
     h1_max_frame_size_closes/1,
-    h1_close_code_reaches_terminate/1
+    h1_close_code_reaches_terminate/1,
+    h1_init_stop_refuses/1,
+    h2_init_stop_refuses/1,
+    h3_init_stop_refuses/1
 ]).
 
 %%====================================================================
@@ -75,7 +78,10 @@ all() ->
         h3_surfaces_peer,
         h1_compressed_echo,
         h1_max_frame_size_closes,
-        h1_close_code_reaches_terminate
+        h1_close_code_reaches_terminate,
+        h1_init_stop_refuses,
+        h2_init_stop_refuses,
+        h3_init_stop_refuses
     ].
 
 init_per_suite(Config) ->
@@ -250,6 +256,43 @@ init_per_testcase(h1_close_code_reaches_terminate, Config) ->
         {port, h1:server_port(Listener)}
         | Config
     ];
+init_per_testcase(h1_init_stop_refuses, Config) ->
+    {ok, Listener} = livery_h1:start(#{
+        port => 0,
+        stack => [report_status(self())],
+        handler => refuse_handler(self())
+    }),
+    [
+        {adapter, h1},
+        {listener, Listener},
+        {port, h1:server_port(Listener)}
+        | Config
+    ];
+init_per_testcase(h2_init_stop_refuses, Config) ->
+    {ok, Listener} = livery_h2:start(#{
+        port => 0,
+        transport => tcp,
+        enable_connect_protocol => true,
+        stack => [report_status(self())],
+        handler => refuse_handler(self())
+    }),
+    [
+        {adapter, h2},
+        {listener, Listener},
+        {port, h2:server_port(Listener)}
+        | Config
+    ];
+init_per_testcase(h3_init_stop_refuses, Config) ->
+    {ok, Listener} = livery_h3:start(#{
+        port => 0,
+        cert => ?config(cert, Config),
+        key => ?config(key, Config),
+        settings => #{enable_connect_protocol => 1},
+        stack => [report_status(self())],
+        handler => refuse_handler(self())
+    }),
+    {ok, Port} = quic:get_server_port(Listener),
+    [{adapter, h3}, {listener, Listener}, {port, Port} | Config];
 init_per_testcase(_TC, Config) ->
     {ok, Listener} = livery_h1:start(#{
         port => 0,
@@ -270,6 +313,35 @@ end_per_testcase(_TC, Config) ->
         h3 -> livery_h3:stop(?config(listener, Config))
     end,
     ok.
+
+%% `/refuse' upgrades to a handler whose init/2 refuses the connection;
+%% any other path upgrades to the echo handler, to check the listener
+%% still serves after a refusal.
+refuse_handler(Notify) ->
+    fun(R) ->
+        case livery_req:path(R) of
+            <<"/refuse">> ->
+                livery_ws:upgrade(R, livery_ws_refuse_handler, #{notify => Notify});
+            _ ->
+                ws_handler(R)
+        end
+    end.
+
+%% Middleware reporting each response status to the test process.
+report_status(Notify) ->
+    fun(Req, Next) ->
+        Resp = Next(Req),
+        Notify ! {upgrade_status, livery_resp:status(Resp)},
+        Resp
+    end.
+
+%% A refused session leaves the stream to the ws library: `upgrade/3'
+%% must not answer it a second time.
+assert_upgrade_taken_over() ->
+    receive
+        {upgrade_status, Status} -> ?assertEqual(101, Status)
+    after 15000 -> ct:fail(no_upgrade_status)
+    end.
 
 %% Shared handler: upgrade to the echo ws_handler.
 ws_handler(R) ->
@@ -473,6 +545,43 @@ h1_close_code_reaches_terminate(Config) ->
             ?assertEqual({remote, 4002, <<"done">>}, Reason)
     after 15000 -> ct:fail(no_server_terminate)
     end.
+
+%% A handler refusing the connection from init/2 with
+%% `{stop, Reason, State}' gets terminate/2 with that reason, the client
+%% sees the connection end, and the listener keeps serving.
+h1_init_stop_refuses(Config) ->
+    Port = ?config(port, Config),
+    Self = self(),
+    Url = iolist_to_binary([
+        <<"ws://127.0.0.1:">>, integer_to_binary(Port), <<"/refuse">>
+    ]),
+    Refused = ws_client:connect(Url, #{
+        handler => livery_ws_client_capture,
+        handler_opts => #{parent => Self}
+    }),
+    receive
+        {ws_server_terminate, Reason} -> ?assertEqual(refused, Reason)
+    after 15000 -> ct:fail(no_server_terminate)
+    end,
+    assert_upgrade_taken_over(),
+    case Refused of
+        {ok, _} ->
+            receive
+                {ws_terminate, _} -> ok
+            after 15000 -> ct:fail(client_not_closed)
+            end;
+        {error, _} ->
+            ok
+    end,
+    {ok, Sess} = ws_client:connect(ws_url(Port), #{
+        handler => livery_ws_client_capture,
+        handler_opts => #{parent => Self}
+    }),
+    receive
+        {captured, {text, <<"ready">>}} -> ok
+    after 15000 -> ct:fail(no_ready_frame)
+    end,
+    ok = ws:close(Sess, 1000).
 
 h1_rejects_request_without_upgrade_headers(Config) ->
     Port = ?config(port, Config),
@@ -745,6 +854,110 @@ h3_echo_text_frame(Config) ->
         ?assertEqual({text, <<"over-h3">>}, Echo)
     after
         catch quic_h3:close(Conn)
+    end.
+
+%% Over HTTP/2 the refused stream ends after its 200, with no second
+%% response, and the connection keeps serving other streams.
+h2_init_stop_refuses(Config) ->
+    Port = ?config(port, Config),
+    {ok, Conn} = h2:connect("127.0.0.1", Port, #{transport => tcp}),
+    try
+        Refused = h2_ws_connect(Conn, <<"/refuse">>),
+        200 = wait_h2_status(Conn, Refused),
+        receive
+            {ws_server_terminate, Reason} -> ?assertEqual(refused, Reason)
+        after 15000 -> ct:fail(no_server_terminate)
+        end,
+        assert_upgrade_taken_over(),
+        ?assertEqual(ended, wait_h2_stream_end(Conn, Refused)),
+        StreamId = h2_ws_connect(Conn, <<"/ws">>),
+        200 = wait_h2_status(Conn, StreamId),
+        {Ready, _} = recv_ws_frame(Conn, StreamId, ws_frame:init_parser(#{role => client})),
+        ?assertEqual({text, <<"ready">>}, Ready)
+    after
+        h2:close(Conn)
+    end.
+
+h2_ws_connect(Conn, Path) ->
+    {ok, StreamId} = h2:request(
+        Conn,
+        [
+            {<<":method">>, <<"CONNECT">>},
+            {<<":scheme">>, <<"http">>},
+            {<<":authority">>, <<"localhost">>},
+            {<<":path">>, Path},
+            {<<"sec-websocket-version">>, <<"13">>}
+        ],
+        #{protocol => <<"websocket">>}
+    ),
+    StreamId.
+
+%% `ended' once the stream is finished or reset; fails on anything that
+%% looks like a second response on it.
+wait_h2_stream_end(Conn, StreamId) ->
+    receive
+        {h2, Conn, {data, StreamId, _, true}} -> ended;
+        {h2, Conn, {data, StreamId, _, false}} -> wait_h2_stream_end(Conn, StreamId);
+        {h2, Conn, {stream_reset, StreamId, _}} -> ended;
+        {h2, Conn, {trailers, StreamId, _}} -> ended;
+        {h2, Conn, {response, StreamId, Status, _}} -> ct:fail({second_response, Status});
+        {h2, Conn, _Other} -> wait_h2_stream_end(Conn, StreamId)
+    after 15000 -> ct:fail(h2_stream_not_ended)
+    end.
+
+%% As h2_init_stop_refuses, over HTTP/3.
+h3_init_stop_refuses(Config) ->
+    Port = ?config(port, Config),
+    {ok, Conn} = quic_h3:connect(
+        <<"localhost">>,
+        Port,
+        #{
+            verify => verify_none,
+            sync => true,
+            settings => #{enable_connect_protocol => 1}
+        }
+    ),
+    try
+        Refused = h3_ws_connect(Conn, <<"/refuse">>),
+        200 = wait_h3_status(Conn, Refused),
+        receive
+            {ws_server_terminate, Reason} -> ?assertEqual(refused, Reason)
+        after 15000 -> ct:fail(no_server_terminate)
+        end,
+        assert_upgrade_taken_over(),
+        ?assertEqual(ended, wait_h3_stream_end(Conn, Refused)),
+        StreamId = h3_ws_connect(Conn, <<"/ws">>),
+        200 = wait_h3_status(Conn, StreamId),
+        {Ready, _} = recv_ws_frame_h3(Conn, StreamId, ws_frame:init_parser(#{role => client})),
+        ?assertEqual({text, <<"ready">>}, Ready)
+    after
+        catch quic_h3:close(Conn)
+    end.
+
+h3_ws_connect(Conn, Path) ->
+    {ok, StreamId} = quic_h3:request(
+        Conn,
+        [
+            {<<":method">>, <<"CONNECT">>},
+            {<<":protocol">>, <<"websocket">>},
+            {<<":scheme">>, <<"https">>},
+            {<<":authority">>, <<"localhost">>},
+            {<<":path">>, Path},
+            {<<"sec-websocket-version">>, <<"13">>}
+        ],
+        #{end_stream => false}
+    ),
+    StreamId.
+
+wait_h3_stream_end(Conn, StreamId) ->
+    receive
+        {quic_h3, Conn, {data, StreamId, _, true}} -> ended;
+        {quic_h3, Conn, {data, StreamId, _, false}} -> wait_h3_stream_end(Conn, StreamId);
+        {quic_h3, Conn, {stream_reset, StreamId, _}} -> ended;
+        {quic_h3, Conn, {trailers, StreamId, _}} -> ended;
+        {quic_h3, Conn, {response, StreamId, Status, _}} -> ct:fail({second_response, Status});
+        {quic_h3, Conn, _Other} -> wait_h3_stream_end(Conn, StreamId)
+    after 15000 -> ct:fail(h3_stream_not_ended)
     end.
 
 %% As h2_large_message_after_upgrade, over HTTP/3.

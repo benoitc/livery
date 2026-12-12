@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A WebSocket guide: routing the upgrade on all three protocols, pushing
+  to a session from another process, refusing and closing a connection,
+  and the session options.
+
 ### Fixed
 
 - When a WebSocket handler refused a connection from `init/2`, Livery
@@ -15,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing more is sent on the stream.
 - Over HTTP/2 and HTTP/3, a WebSocket handler did not get the query
   string in its request, as it does over HTTP/1.1. It now does.
+- The "Build a complete service" tutorial routed its WebSocket with
+  `GET`, which only matches over HTTP/1.1. It now matches any method, so
+  the upgrade works over HTTP/2 and HTTP/3 too.
 
 ### Changed
 

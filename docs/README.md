@@ -86,9 +86,10 @@ Recipes. Each guide takes one task and shows how to do it.
 - [Sign in with passkeys](guides/sign-in-with-passkeys.md)
 - [Add one-time codes as a second factor](guides/add-totp.md)
 
-**MCP, A2A and WebTransport**
+**MCP, A2A, WebSocket and WebTransport**
 - [Serve MCP tools](guides/serve-mcp-tools.md)
 - [Serve A2A agents](guides/serve-a2a-agents.md)
+- [Serve WebSockets](guides/serve-websockets.md)
 - [Serve WebTransport](guides/serve-webtransport.md)
 
 **Calling out**

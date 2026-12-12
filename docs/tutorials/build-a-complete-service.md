@@ -80,7 +80,7 @@ router() ->
         {<<"GET">>, <<"/notes/:id">>, {?MODULE, show_note}},
         {<<"DELETE">>, <<"/notes/:id">>, {?MODULE, delete_note}},
         {<<"GET">>, <<"/events">>, {?MODULE, events}},
-        {<<"GET">>, <<"/ws">>, {?MODULE, ws}}
+        {'_', <<"/ws">>, {?MODULE, ws}}
     ]).
 ```
 
@@ -261,9 +261,12 @@ terminate(_Reason, _State) -> ok.
 ```
 
 The nice part: the upgrade uses the listener you already have. On
-HTTP/1.1 it is the usual Upgrade handshake; on HTTP/2 and HTTP/3 it is
-extended CONNECT. The same handler works on all three, with nothing
-extra to set up.
+HTTP/1.1 it is the usual Upgrade handshake on a `GET`; on HTTP/2 and
+HTTP/3 it is an extended `CONNECT`. That is why the `/ws` route in
+section 3 matches any method (`'_'`): the same handler then works on all
+three, with nothing extra to set up. The
+[WebSocket guide](../guides/serve-websockets.md) covers pushing,
+refusing and closing.
 
 ## 8. Serve three protocols at once
 

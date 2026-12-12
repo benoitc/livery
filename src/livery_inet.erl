@@ -1,9 +1,13 @@
-%% @doc Shared listen-address option translation.
-%%
-%% Every adapter accepts the same `ip'/`inet6' listen options; this
-%% module turns them into the `[inet6 | {ip, Addr}]' socket option list
-%% the wire libraries expect.
 -module(livery_inet).
+-moduledoc """
+Turns the `ip` and `inet6` listen options into socket options.
+
+Every listener takes the same two options to choose the address it
+binds to (see the guide "How to bind to a specific address or IPv6").
+An adapter whose wire library wants socket options calls this module to
+turn them into the `[inet6 | {ip, Address}]` list that `gen_tcp`, `ssl`
+or QUIC take. `livery_h3` uses it, and so can an adapter you write.
+""".
 
 -export([socket_addr_opts/1]).
 

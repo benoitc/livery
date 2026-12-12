@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An HTTP/3 listener given an IPv4 `ip` together with `inet6 => true`
+  failed to start. The address you give now decides the address family,
+  as it already did on the HTTP/1.1 and HTTP/2 TLS listener, and
+  `inet6 => true` only matters when you give no address.
+
 ## [0.16.1] - 2026-12-12
 
 Livery moves to erlang_ws 0.6.0 and hackney 4.13.0. A WebSocket handler

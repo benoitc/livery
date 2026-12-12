@@ -12,7 +12,8 @@ Every listener accepts two options, on `start_service/1`,
 - `ip => inet:ip_address()`: the bind address. An IPv6 8-tuple selects
   the IPv6 family automatically.
 - `inet6 => true`: bind the IPv6 wildcard (`::`) when you do not want to
-  name a specific address.
+  name a specific address. When you give `ip`, it decides the family and
+  `inet6` is ignored.
 
 They work the same across all three protocols (HTTP/1.1, HTTP/2, and
 HTTP/3 over QUIC).
@@ -165,8 +166,8 @@ start function, and it starts and stops its own listener:
 The bind options are a convention that Livery does not enforce: a custom
 adapter honours
 `ip`/`inet6` by running them through `livery_inet:socket_addr_opts/1`
-(the same helper the built-ins use) and handing the result to its wire
-library. See [Adapters](../concepts/adapters.md) for the behaviour and
+(the helper `livery_h3` and the HTTP/1.1 and HTTP/2 TLS listener use) and
+handing the result to its wire library. See [Adapters](../concepts/adapters.md) for the behaviour and
 `examples/livery_example_adapter.erl` for a complete, runnable one.
 
 ### IPv6 on every protocol

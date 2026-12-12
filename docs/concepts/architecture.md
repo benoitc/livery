@@ -173,4 +173,4 @@ them, so no single process sits on the request path.
 - [Adapters](adapters.md) - the behaviour in detail
 - [Request lifecycle](request-lifecycle.md) - message flow
 - Tutorial: [Build a complete service](../tutorials/build-a-complete-service.md)
-- Long-form: [design.md](../design.md)
+- Design rules, scope and road to 1.0: [Design](../design.md)

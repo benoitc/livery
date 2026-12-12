@@ -122,7 +122,8 @@ does.
 - [Adapters](concepts/adapters.md)
 - [Streaming and backpressure](concepts/streaming-and-backpressure.md)
 
-For the long-form architecture write-up, see [design.md](design.md).
+The rules Livery is built on, what it leaves out and what 1.0 needs are
+in [Design](design.md).
 
 ## Reference
 
@@ -154,4 +155,4 @@ Companion libraries built on Livery, each in its own repo:
 The API, the H1, H2 and H3 adapters, and `livery:start_service/1`
 are all in place and tested end to end (the parity suite runs the same
 handlers through every adapter and compares what comes back).
-See [design.md](design.md) for the long-form architecture.
+See "Toward 1.0" in [Design](design.md) for what remains before 1.0.

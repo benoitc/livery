@@ -2,8 +2,8 @@
 
 This page is for people changing Livery itself. For using it, start with
 the [Quickstart](docs/quickstart.md) and the [guides](docs/README.md). For
-finding your way around the source, read [AGENTS.md](AGENTS.md#architecture)
-and [docs/design.md](docs/design.md).
+finding your way around the source, read [AGENTS.md](AGENTS.md#architecture);
+[docs/design.md](docs/design.md) has the rules every change is checked against.
 
 ## Write for the person who reads it
 

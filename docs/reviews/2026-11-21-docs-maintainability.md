@@ -4,6 +4,47 @@ Review of `main` at 96be7aa (after 0.14.1, with #122 and #123 merged; #124
 open), made on 2026-11-21 before the next release. It is the first review
 of Livery; the next one updates this file. Nothing in `src/` was changed.
 
+## Update before 0.16.1
+
+Rechecked on 2026-12-12, on `main` at 650e820 (0.16.0) with the erlang_ws
+0.6.0 and hackney 4.13.0 bump on top. 0.16.0 shipped without an update
+of this plan. Since e769309, three changes merged: qlog traces kept when
+Common Test fails in CI (#128), dependency updates and scoped MCP
+registries (#129), and the 0.16.0 release. In `src/` only
+`livery_mcp.erl` changed (17 lines, now 205), and its new `scope` option
+is documented in `docs/guides/serve-mcp-tools.md` with an example and an
+options row. Still 98 modules, now about 19,600 lines with comments.
+
+What 0.15.0 fixed still holds: all 54 guides are in the docs index and
+all 98 modules are in a sidebar group.
+
+New finding: there is no WebSocket guide. WebTransport has
+`serve-webtransport.md`; WebSocket is only covered by section 7 of the
+"Build a complete service" tutorial and the `livery_ws` module doc. A
+reader cannot find out from the guides how to refuse a connection from
+`init/2`, set the frame and message limits, turn on compression, or
+push messages to a session from another process. This release makes
+the first one matter: with erlang_ws 0.6.0, `{stop, Reason}` from
+`init/2` is refused and only `{stop, Reason, State}` works. A
+`docs/guides/serve-websockets.md` written like the WebTransport guide
+would close it, pointing to `livery_ws`, `livery_ws_SUITE` and
+`examples/livery_example_ws.erl`. Primary problem: documentation.
+
+Still open, unchanged: the authentication and outbound client concept
+pages, the code map and "If you want to..." pages, `docs/features.md`
+and `docs/design.md`, the `livery_inet` module doc, and the five
+questions in section 13.
+
+Fixed in 0.16.1, as the maintainer chose: `docs/guides/serve-websockets.md`
+is written and listed in the docs index and the ex_doc extras (55
+guides). Writing it found three more problems, fixed in the same
+release: a refusal from `init/2` was answered with a 500 on the
+upgraded stream, the handler's `Req` had no `query` over HTTP/2 and
+HTTP/3, and the tutorial routed its WebSocket with `GET`, which does
+not match the extended `CONNECT` of HTTP/2 and HTTP/3. The outbound
+requests guide also gained a section on hackney 4.13's
+`max_keepalive_timeout`.
+
 ## Update before the release after 0.15.0
 
 Rechecked on `main` at e769309, the same day. Only #126 merged since

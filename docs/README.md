@@ -125,6 +125,20 @@ does.
 The rules Livery is built on, what it leaves out and what 1.0 needs are
 in [Design](design.md).
 
+## Changing Livery
+
+For contributors. Start with [Start here](contributing/start-here.md),
+then use the [code map](contributing/code-map.md) to find where a part
+lives and which tests cover it. If you want to:
+
+- [Add a middleware](contributing/add-a-middleware.md)
+- [Change how a response is written](contributing/change-response-writing.md)
+- [Add an adapter](contributing/add-an-adapter.md)
+- [Add an authentication method](contributing/add-an-auth-method.md)
+- [Add an outbound client layer](contributing/add-a-client-layer.md)
+- [Follow a request through the system](contributing/debug-a-request.md)
+- [Bump a wire library](contributing/bump-a-wire-library.md)
+
 ## Reference
 
 For looking things up. [ex_doc](https://hexdocs.pm/ex_doc) generates

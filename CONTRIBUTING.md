@@ -2,7 +2,9 @@
 
 This page is for people changing Livery itself. For using it, start with
 the [Quickstart](docs/quickstart.md) and the [guides](docs/README.md). For
-finding your way around the source, read [AGENTS.md](AGENTS.md#architecture);
+finding your way around the source, start with
+[docs/contributing/start-here.md](docs/contributing/start-here.md): what to
+read first, a code map, and a page for each common change.
 [docs/design.md](docs/design.md) has the rules every change is checked against.
 
 ## Write for the person who reads it
@@ -138,7 +140,9 @@ rebar3 ct
 
 ## Tests
 
-- `test/*_tests.erl` are EUnit tests, run by `rebar3 eunit`.
+- `test/*_tests.erl` are EUnit tests, run by `rebar3 eunit`. Many modules
+  have no test file of their own name and are covered by their subsystem's
+  tests; the [code map](docs/contributing/code-map.md) says which.
 - `test/*_SUITE.erl` are Common Test suites, run one at a time with
   `rebar3 ct --suite=test/livery_h2_SUITE`.
 - `livery_parity_SUITE` runs the same requests through every adapter and

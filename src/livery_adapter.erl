@@ -36,8 +36,11 @@ here.
   reported as `informational => false` in `capabilities/1`, and
   `livery_req:inform/3` returns `{error, unsupported}`.
 - `accept_ws(Stream, Req, HandlerMod, Opts) -> {ok, Pid} | {error, _}`:
-  optional: hand the stream to a WebSocket session. `livery_ws:upgrade/3`
-  answers `501` on an adapter that does not implement it.
+  optional: hand the stream to a WebSocket session. Start it with
+  `livery_ws:accept_session/6` once the handshake response is sent, so
+  a session that fails to start is not answered twice.
+  `livery_ws:upgrade/3` answers `501` on an adapter that does not
+  implement it.
 - `accept_wt(Stream, Req, HandlerMod, Opts) -> {ok, Pid} | {error, _}`:
   optional: hand the stream to a WebTransport session.
   `livery_wt:upgrade/3` answers `501` on an adapter that does not

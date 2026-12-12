@@ -25,7 +25,7 @@ via `livery_ws_h3`).
 
 -include("livery.hrl").
 
--export([upgrade/3, handshake_opts/1, deflate_opts/3]).
+-export([upgrade/3, accept_session/6, handshake_opts/1, deflate_opts/3]).
 
 -export_type([handler_module/0, handler_opts/0]).
 
@@ -58,15 +58,22 @@ When the session ends because the peer sent a close frame, the
 handler's `terminate/2` receives `{remote, Code, Reason}` (or
 `remote` for a bare close without a status code).
 
+The handler's `init/2` runs once the handshake response is sent. It
+refuses the connection by returning `{stop, Reason, State}`: the
+stream is closed and `terminate/2` receives `Reason` and `State`. To
+answer with an HTTP status instead, such as `403`, decide before
+calling `upgrade/3`.
+
 The handler's `Req` carries `peer => {IpAddress, Port}`, the client
 address from the socket (H1), the h2 connection (H2), or the QUIC
 connection (H3).
 
 Returns a `#livery_resp{}` value:
 
-- `status = 101, body = taken_over` on a successful handshake.
-  The adapter owns nothing further on this stream after this
-  point.
+- `status = 101, body = taken_over` once the handshake response is
+  sent, including when the handler's `init/2` then refuses the
+  connection. The adapter owns nothing further on this stream after
+  this point.
 - `status = 400` with a textual body when the inbound headers do
   not satisfy RFC 6455.
 - `status = 501` when the adapter does not implement `accept_ws/4`
@@ -79,31 +86,46 @@ upgrade(Req, HandlerMod, Opts) ->
     case livery_adapter:implements(Adapter, accept_ws, 4) of
         true ->
             Stream = livery_req:stream(Req),
-            case Adapter:accept_ws(Stream, Req, HandlerMod, Opts) of
-                {ok, _SessionPid} ->
-                    #livery_resp{status = 101, body = taken_over};
-                {error, {bad_request, Why}} ->
-                    livery_resp:text(
-                        400,
-                        iolist_to_binary([
-                            <<"bad ws upgrade: ">>,
-                            format_reason(Why)
-                        ])
-                    );
-                {error, Reason} ->
-                    livery_resp:text(
-                        500,
-                        iolist_to_binary([
-                            <<"ws upgrade failed: ">>,
-                            format_reason(Reason)
-                        ])
-                    )
-            end;
+            upgrade_result(Adapter:accept_ws(Stream, Req, HandlerMod, Opts));
         false ->
             livery_resp:text(
                 501,
                 <<"WebSocket upgrade not supported on this protocol">>
             )
+    end.
+
+-spec upgrade_result({ok, pid()} | {error, term()}) -> livery_resp:resp().
+upgrade_result({ok, _SessionPid}) ->
+    #livery_resp{status = 101, body = taken_over};
+upgrade_result({error, {session, _Reason}}) ->
+    %% The handshake response is out and the session closed the stream,
+    %% so there is nothing left to answer.
+    #livery_resp{status = 101, body = taken_over};
+upgrade_result({error, {bad_request, Why}}) ->
+    livery_resp:text(
+        400,
+        iolist_to_binary([<<"bad ws upgrade: ">>, format_reason(Why)])
+    );
+upgrade_result({error, Reason}) ->
+    livery_resp:text(
+        500,
+        iolist_to_binary([<<"ws upgrade failed: ">>, format_reason(Reason)])
+    ).
+
+-doc """
+Start the `ws` session on a stream whose handshake response is sent.
+Called by the H1/H2/H3 adapters in place of `ws:accept/6`.
+
+A failure is returned as `{error, {session, Reason}}`, for example
+when the handler's `init/2` refuses the connection, so `upgrade/3`
+knows not to answer on the stream again.
+""".
+-spec accept_session(module(), term(), map(), handler_module(), handler_opts(), map()) ->
+    {ok, pid()} | {error, {session, term()}}.
+accept_session(Transport, Handle, WsReq, HandlerMod, Opts, AcceptOpts) ->
+    case ws:accept(Transport, Handle, WsReq, HandlerMod, Opts, AcceptOpts) of
+        {ok, Pid} -> {ok, Pid};
+        {error, Reason} -> {error, {session, Reason}}
     end.
 
 -doc """

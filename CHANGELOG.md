@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- When a WebSocket handler refused a connection from `init/2`, Livery
+  answered 500 on a stream that was already upgraded, so access logs and
+  metrics counted an error. The upgrade is now recorded as such and
+  nothing more is sent on the stream.
+
 ### Changed
 
 - Livery now uses erlang_ws 0.6.0 and hackney 4.13.0.

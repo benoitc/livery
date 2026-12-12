@@ -330,7 +330,7 @@ session.
 Validates the RFC 6455 handshake headers (negotiating a
 subprotocol when `Opts` carries `subprotocols`), replies 101 via
 `h1:accept_upgrade/3`, takes ownership of the raw socket, and
-calls `ws:accept/6` with the supplied handler module, opts, and
+calls `livery_ws:accept_session/6` with the supplied handler module, opts, and
 any `idle_timeout`. The handler's `Req` carries the socket `peer`.
 
 Returns `{ok, SessionPid}` on success or `{error, _}` on a bad
@@ -353,7 +353,7 @@ accept_ws({Conn, StreamId, _Alpn}, Req, HandlerMod, Opts) ->
             case h1:accept_upgrade(Conn, StreamId, RespHeaders) of
                 {ok, Socket, _BufferedBytes} ->
                     WsReq = build_ws_req(Req, Socket),
-                    ws:accept(
+                    livery_ws:accept_session(
                         ws_transport(Req),
                         Socket,
                         WsReq,

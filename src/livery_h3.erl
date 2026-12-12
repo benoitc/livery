@@ -286,7 +286,7 @@ accept_ws({Conn, StreamId}, Req, HandlerMod, Opts) ->
                         headers => livery_req:headers(Req),
                         peer => h3_peer(Conn)
                     },
-                    ws:accept(
+                    livery_ws:accept_session(
                         livery_ws_h3,
                         {Conn, StreamId},
                         WsReq,

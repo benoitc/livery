@@ -212,6 +212,28 @@ livery_client:new(#{
 }).
 ```
 
+### Keep pooled connections open longer
+
+hackney closes a pooled connection after 2 seconds idle, whatever
+timeout you give the pool. If you call a server less often than that,
+every request opens a new connection. Raise the ceiling with hackney's
+`max_keepalive_timeout` setting, then give the client a pool whose
+timeout fits under it:
+
+```erlang
+%% sys.config: {hackney, [{max_keepalive_timeout, 60000}]}
+ok = hackney_pool:start_pool(poller, [{timeout, 30000}]),
+Client = livery_client:new(#{
+    base_url     => <<"https://api.example.com">>,
+    adapter_opts => #{hackney => [{pool, poller}]}
+}).
+```
+
+Keep the pool's timeout below the server's own idle timeout, or a
+request can go out on a connection the server is closing.
+
+### Use another HTTP client
+
 The transport is a `livery_client_adapter`, the client-side counterpart
 of `livery_adapter`. To use a different HTTP client, implement that
 behaviour and pass `adapter => your_module`.

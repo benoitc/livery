@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A WebSocket guide: routing the upgrade on all three protocols, pushing
   to a session from another process, refusing and closing a connection,
   and the session options.
+- The outbound requests guide explains how to keep pooled connections
+  open longer than 2 seconds.
 
 ### Fixed
 

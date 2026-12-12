@@ -22,11 +22,20 @@ handlers once and they serve every protocol.
         └───────────────────┼───────────────────┘
                             │
                      router + middleware
+                (auth: bearer, introspection,
+                  sessions, sign-in routes)
                             │
         ┌───────────────────┼───────────────────┐
         │                   │                   │
-      REST               MCP              streaming/SSE
+      REST               MCP, A2A         streaming/SSE
     OpenAPI          Streamable HTTP       WebSocket, WT
+        │                   │                   │
+        └───────────────────┼───────────────────┘
+                            │  calls to other services
+                            ▼
+                      livery_client
+              layers around a transport adapter
+             (hackney, on the same h2 and quic)
 ```
 
 ## The two layers
@@ -39,7 +48,11 @@ of this.
 **Developer layer.** Livery provides the request value, response
 value, router, middleware, extractors, body reader, per-request
 process, service runtime, observability, auth, OpenAPI, MCP, and
-WebTransport integration.
+WebTransport integration. Authentication is middleware and routes in
+the same stack as everything else (see
+[Authentication](authentication.md)), and `livery_client` takes the same
+model outbound for the calls your handlers make (see
+[The outbound client](outbound-client.md)).
 
 ## One app, three adapters
 

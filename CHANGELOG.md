@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Concept pages explain how authentication fits together (what runs on
+  every request, what you mount as routes, where state lives and what
+  changes in a cluster) and how the outbound client is built.
+- Docs for contributors: where to start, a map of the code with the
+  tests for each part, and guides for the common changes.
+
 ### Fixed
 
 - An HTTP/3 listener given an IPv4 `ip` together with `inet6 => true`

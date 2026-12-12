@@ -232,18 +232,12 @@ emit_body(_Adapter, _Stream, _Status, _Hs, taken_over, _Trailers, _EndOpts) ->
 emit_body(Adapter, Stream, Status, Hs, empty, _Trailers, EndOpts) ->
     send_headers(Adapter, Stream, Status, Hs, EndOpts#{end_stream => true});
 emit_body(Adapter, Stream, Status, Hs, {full, IoData}, Trailers, EndOpts) ->
-    HasTrailers = Trailers =/= undefined,
     case iolist_size(IoData) of
-        0 when not HasTrailers ->
-            send_headers(Adapter, Stream, Status, Hs, EndOpts#{end_stream => true});
         0 ->
-            case send_headers(Adapter, Stream, Status, Hs, #{end_stream => false}) of
-                ok -> emit_trailers(Adapter, Stream, Trailers);
-                Other -> Other
-            end;
+            send_empty(Adapter, Stream, Status, Hs, Trailers, EndOpts);
         _ ->
             CanCoalesce =
-                not HasTrailers andalso
+                Trailers =:= undefined andalso
                     erlang:function_exported(Adapter, send_full, 5),
             case CanCoalesce of
                 true ->
@@ -286,6 +280,25 @@ emit_body(Adapter, Stream, _Status, Hs, {deferred, Resolver}, _Trailers, _EndOpt
     Resolved = livery_resp:resolve_deferred(Hs, Resolver()),
     emit(Adapter, Stream, Resolved);
 emit_body(Adapter, Stream, Status, Hs, {file, Path, Range}, Trailers, _EndOpts) ->
+    emit_file(Adapter, Stream, Status, Hs, Path, Range, Trailers);
+emit_body(Adapter, Stream, _Status, _Hs, {upgrade, _Kind, _State}, _Trailers, _EndOpts) ->
+    %% Upgrades are handled at the adapter level (livery_ws, livery_wt).
+    reset(Adapter, Stream, upgrade_not_handled_at_emit),
+    {error, not_implemented}.
+
+%% A response without body bytes: the headers end the stream, unless
+%% trailers follow them.
+send_empty(Adapter, Stream, Status, Hs, undefined, EndOpts) ->
+    send_headers(Adapter, Stream, Status, Hs, EndOpts#{end_stream => true});
+send_empty(Adapter, Stream, Status, Hs, Trailers, _EndOpts) ->
+    case send_headers(Adapter, Stream, Status, Hs, #{end_stream => false}) of
+        ok -> emit_trailers(Adapter, Stream, Trailers);
+        Other -> Other
+    end.
+
+%% A file response: the part of the file the range asks for, or 404, 416,
+%% or a reset when the file cannot be read.
+emit_file(Adapter, Stream, Status, Hs, Path, Range, Trailers) ->
     case file_segment(Path, Range) of
         {error, enoent} ->
             send_headers(Adapter, Stream, 404, [], #{end_stream => true});
@@ -294,66 +307,16 @@ emit_body(Adapter, Stream, Status, Hs, {file, Path, Range}, Trailers, _EndOpts) 
         {error, Reason} ->
             reset(Adapter, Stream, Reason),
             {error, Reason};
+        {ok, Offset, 0, FileSize} ->
+            {Status1, Hs1} = file_headers(Status, Hs, Offset, 0, FileSize, Range),
+            send_empty(Adapter, Stream, Status1, Hs1, Trailers, #{});
         {ok, Offset, Length, FileSize} ->
-            {Status1, Hs1} = file_headers(
-                Status,
-                Hs,
-                Offset,
-                Length,
-                FileSize,
-                Range
-            ),
-            HasTrailers = Trailers =/= undefined,
-            case Length of
-                0 when not HasTrailers ->
-                    send_headers(
-                        Adapter,
-                        Stream,
-                        Status1,
-                        Hs1,
-                        #{end_stream => true}
-                    );
-                0 ->
-                    case
-                        send_headers(
-                            Adapter,
-                            Stream,
-                            Status1,
-                            Hs1,
-                            #{end_stream => false}
-                        )
-                    of
-                        ok -> emit_trailers(Adapter, Stream, Trailers);
-                        Other -> Other
-                    end;
-                _ ->
-                    case
-                        send_headers(
-                            Adapter,
-                            Stream,
-                            Status1,
-                            Hs1,
-                            #{end_stream => false}
-                        )
-                    of
-                        ok ->
-                            stream_file(
-                                Adapter,
-                                Stream,
-                                Path,
-                                Offset,
-                                Length,
-                                Trailers
-                            );
-                        Other ->
-                            Other
-                    end
+            {Status1, Hs1} = file_headers(Status, Hs, Offset, Length, FileSize, Range),
+            case send_headers(Adapter, Stream, Status1, Hs1, #{end_stream => false}) of
+                ok -> stream_file(Adapter, Stream, Path, Offset, Length, Trailers);
+                Other -> Other
             end
-    end;
-emit_body(Adapter, Stream, _Status, _Hs, {upgrade, _Kind, _State}, _Trailers, _EndOpts) ->
-    %% Upgrades are handled at the adapter level (livery_ws, livery_wt).
-    reset(Adapter, Stream, upgrade_not_handled_at_emit),
-    {error, not_implemented}.
+    end.
 
 %% The first write of a response. The worker notes it, so a crash from
 %% here on resets the stream instead of answering 500 inside it.

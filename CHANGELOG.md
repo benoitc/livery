@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Livery now uses erlang_ws 0.6.0 and hackney 4.13.0.
+- WebSocket: messages sent to a connection while its handshake is
+  finishing are delivered instead of being lost, and a connection closed
+  in that window completes its close handshake instead of waiting for
+  the close timeout. Close codes 1012, 1013 and 1014 are accepted, and a
+  code that must not be sent, such as 1005, goes out as 1002.
+- WebSocket handlers refuse a connection from `init/2` with
+  `{stop, Reason, State}`, as the `ws_handler` behaviour describes. The
+  undocumented `{stop, Reason}` is now refused as a bad return value, so
+  a handler that used it no longer gets the stop reason it asked for.
+- Outbound requests: a 204 or 304 response no longer closes its pooled
+  connection, so polling an endpoint that answers 204 reuses one
+  connection instead of opening a new one each time. Pooled connections
+  can stay idle longer than 2 seconds if you raise hackney's
+  `max_keepalive_timeout` application setting.
+
 ## [0.16.0] - 2026-12-01
 
 ### Added

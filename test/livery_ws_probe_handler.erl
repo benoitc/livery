@@ -1,15 +1,22 @@
 %% @doc Server-side `ws_handler' used by livery_ws_SUITE.
 %%
-%% On connect it emits a single text frame carrying the client peer it
-%% saw in the handshake `Req' (`peer:Ip:Port', or `peer:undefined'), so a
-%% test can assert the adapter surfaced the peer address to the handler.
+%% On connect it emits a single text frame carrying the client peer and
+%% the query string it saw in the handshake `Req'
+%% (`peer:Ip:Port query:Qs', with `undefined' for a missing one), so a
+%% test can assert the adapter surfaced both to the handler.
 -module(livery_ws_probe_handler).
 -behaviour(ws_handler).
 
 -export([init/2, handle_in/2, handle_info/2, terminate/2]).
 
 init(Req, _Opts) ->
-    {reply, [{text, format_peer(maps:get(peer, Req, undefined))}], undefined}.
+    Peer = format_peer(maps:get(peer, Req, undefined)),
+    Query =
+        case maps:get(query, Req, undefined) of
+            undefined -> <<"undefined">>;
+            Qs -> Qs
+        end,
+    {reply, [{text, <<Peer/binary, " query:", Query/binary>>}], undefined}.
 
 handle_in(_Frame, State) ->
     {ok, State}.

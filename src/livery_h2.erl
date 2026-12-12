@@ -250,6 +250,7 @@ accept_ws({Conn, StreamId, _Alpn}, Req, HandlerMod, Opts) ->
                     WsReq = #{
                         method => <<"CONNECT">>,
                         path => livery_req:path(Req),
+                        query => livery_req:query(Req),
                         headers => livery_req:headers(Req),
                         peer => h2_peer(Conn)
                     },

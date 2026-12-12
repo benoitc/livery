@@ -81,7 +81,7 @@ Livery puts that layer in one package.
 - **Already used** by companion libraries for gRPC, S3 storage and
   Stripe payments (see the [Ecosystem](ecosystem.md)).
 - **The road to 1.0** is written down, with the status of each step, in
-  "Toward 1.0", the last section of the [design document](design.md).
+  "Toward 1.0" in the [design document](design.md).
 
 ## Who is behind it
 
@@ -95,4 +95,5 @@ it can reach out for support or sponsorship through the contact on the
 - [Overview](overview.md): the same story for developers, with the
   design principles.
 - [Quickstart](quickstart.md): a working service in five minutes.
-- [Design document](design.md): how it is built and why.
+- [Design document](design.md): the rules it is built on, what it leaves
+  out, and what 1.0 needs.

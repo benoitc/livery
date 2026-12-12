@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Docs for contributors: where to start, a map of the code with the
   tests for each part, and guides for the common changes.
 
+### Deprecated
+
+- The `pipeline` option of `livery_h1`. It has had no effect on a server
+  since 0.15.0, where pipelined requests are always served one at a
+  time, in order. It is still accepted, and will be removed in 1.0: drop
+  it from your listener options.
+
 ### Fixed
 
 - An HTTP/3 listener given an IPv4 `ip` together with `inet6 => true`

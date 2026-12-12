@@ -31,8 +31,11 @@ the architecture diagram redrawn with both, and a module doc for
 listener given an IPv4 `ip` with `inet6 => true` failed to start,
 because `livery_inet` and `livery_h1h2` read the two options differently.
 
-Still open: question 5 (the `pipeline` option of `livery_h1`, a no-op
-since #124) and the two items in `docs/features.md`.
+Question 5, answered the same day: the `pipeline` option of `livery_h1`,
+a no-op since #124, stays accepted until 1.0, is marked deprecated in
+its type and the CHANGELOG, and is removed with 1.0.
+
+Still open: the two items in `docs/features.md`.
 
 ## Update before 0.16.1
 

@@ -4,6 +4,36 @@ Review of `main` at 96be7aa (after 0.14.1, with #122 and #123 merged; #124
 open), made on 2026-11-21 before the next release. It is the first review
 of Livery; the next one updates this file. Nothing in `src/` was changed.
 
+## Implemented after 0.16.1
+
+The maintainer answered questions 1 to 4 of section 13 on 2026-12-12 and
+asked for the plan to be done, in one pull request:
+
+1. `docs/design.md` is a living design page. It is down from 423 to
+   about 140 lines: what Livery is, the five rules and what follows from
+   them, performance principles, out of scope, and "Toward 1.0". The
+   rest is replaced by links to the pages that now cover it.
+2. `docs/features.md` keeps only open work. Two items remain: the
+   external HTTP/3 benchmark client and Front-Channel Logout. The
+   HTTP/3 header validation item was already done upstream (erlang_quic
+   #136).
+3. No `livery_emit` split. File emission moved out of `emit_body/7`
+   (132 lines down to about 60) and the empty-body case is shared.
+4. Contributor pages live in `docs/contributing/` and are published:
+   a start page, a code map with the tests for each part, and guides to
+   add a middleware, change how a response is written, add an adapter,
+   add an authentication method, add a client layer, follow a request
+   through the system, and bump a wire library.
+
+Also done: concept pages for authentication and the outbound client,
+the architecture diagram redrawn with both, and a module doc for
+`livery_inet`. Writing that doc found a bug, fixed with tests: an HTTP/3
+listener given an IPv4 `ip` with `inet6 => true` failed to start,
+because `livery_inet` and `livery_h1h2` read the two options differently.
+
+Still open: question 5 (the `pipeline` option of `livery_h1`, a no-op
+since #124) and the two items in `docs/features.md`.
+
 ## Update before 0.16.1
 
 Rechecked on 2026-12-12, on `main` at 650e820 (0.16.0) with the erlang_ws

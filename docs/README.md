@@ -121,6 +121,7 @@ does.
 - [Request lifecycle](concepts/request-lifecycle.md)
 - [Adapters](concepts/adapters.md)
 - [Streaming and backpressure](concepts/streaming-and-backpressure.md)
+- [Authentication](concepts/authentication.md)
 
 The rules Livery is built on, what it leaves out and what 1.0 needs are
 in [Design](design.md).

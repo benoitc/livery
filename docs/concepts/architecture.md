@@ -172,5 +172,6 @@ them, so no single process sits on the request path.
 
 - [Adapters](adapters.md) - the behaviour in detail
 - [Request lifecycle](request-lifecycle.md) - message flow
+- [Authentication](authentication.md) - how the auth pieces fit
 - Tutorial: [Build a complete service](../tutorials/build-a-complete-service.md)
 - Design rules, scope and road to 1.0: [Design](../design.md)

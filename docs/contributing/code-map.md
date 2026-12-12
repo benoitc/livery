@@ -113,7 +113,8 @@ and write the stream, so they share limits and error answers.
 
 ## Authentication
 
-`src/auth/` holds three families. Read the spec table and the Known
+`src/auth/` holds three families, explained in
+[Authentication](../concepts/authentication.md). Read the spec table and the Known
 deviations in [AGENTS.md](https://github.com/benoitc/livery/blob/main/AGENTS.md#specifications) before
 changing any of them, and [SECURITY.md](https://github.com/benoitc/livery/blob/main/SECURITY.md) for what is a
 security issue.

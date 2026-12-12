@@ -18,7 +18,9 @@ rest.
    authentication the configuration asks for is a security issue; how
    Livery answers a well-formed request is usually a plain bug. The line
    between the two decides how the change is handled.
-3. Find the family in the [code map](code-map.md#authentication), and the
+3. Read [Authentication](../concepts/authentication.md) for how the
+   families fit and where state lives.
+4. Find the family in the [code map](code-map.md#authentication), and the
    module closest to what you want. A new check on a bearer token, for
    example, sits next to `livery_auth_bearer` and `livery_auth_stepup`;
    a new sign-in flow next to `livery_auth_login`.

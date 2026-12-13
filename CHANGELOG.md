@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-13
+
+Livery moves to quic 3.4.0, webtransport 0.5.15 and hackney 4.13.2,
+which harden HTTP/3 against clients that send too much or never prove
+their address. A plain `CONNECT` now reaches the handler with the same
+path on every protocol, and an HTTP/3 listener given an IPv4 address
+with `inet6` starts. New concept pages cover authentication and the
+outbound client, and new pages help contributors find their way. The
+`pipeline` option of `livery_h1` is deprecated.
+
 ### Added
 
 - Concept pages explain how authentication fits together (what runs on

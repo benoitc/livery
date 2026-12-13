@@ -22,6 +22,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   time, in order. It is still accepted, and will be removed in 1.0: drop
   it from your listener options.
 
+### Changed
+
+- Livery now uses quic 3.4.0, webtransport 0.5.15 and hackney 4.13.2.
+- HTTP/3: a listener no longer keeps any number of connections from
+  clients that have not proved their address; past 1024 it answers new
+  ones with a Retry (RFC 9000 section 8.1). Partial frames and malformed
+  header compression data from a client are bounded or refused.
+- HTTP/3: during shutdown, a request that arrives after the server said
+  it would stop is refused in a way that tells the client it can retry
+  elsewhere (RFC 9114 section 5.2).
+- WebTransport: small datagrams sent together share packets, so a burst
+  loses less to packet loss.
+- Outbound HTTP/3: a resumption ticket is offered only to the server
+  that issued it, and a packet that fails to decrypt during the
+  handshake is dropped instead of ending the connection.
+
 ### Fixed
 
 - An HTTP/3 listener given an IPv4 `ip` together with `inet6 => true`

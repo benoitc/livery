@@ -40,6 +40,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A plain `CONNECT` request (one that opens a tunnel, not a WebSocket or
+  WebTransport session) reached the handler with the path `/` over
+  HTTP/2, and crashed the request over HTTP/3, where quic 3.4.0 now lets
+  it through. The handler now sees the target to connect to,
+  `host:port`, as its path on every protocol, as it already did over
+  HTTP/1.1 (RFC 9113 section 8.5, RFC 9114 section 4.4).
 - An HTTP/3 listener given an IPv4 `ip` together with `inet6 => true`
   failed to start. The address you give now decides the address family,
   as it already did on the HTTP/1.1 and HTTP/2 TLS listener, and

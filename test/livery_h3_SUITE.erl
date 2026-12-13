@@ -23,6 +23,7 @@
 
 -export([
     text_response/1,
+    plain_connect_target/1,
     ipv4_ip_with_inet6_flag/1,
     emit_reset_no_disconnect/1,
     large_body_backpressure/1,
@@ -56,6 +57,7 @@ all() ->
     [
         text_response,
         ipv4_ip_with_inet6_flag,
+        plain_connect_target,
         emit_reset_no_disconnect,
         large_body_backpressure,
         json_response,
@@ -257,6 +259,40 @@ ipv4_ip_with_inet6_flag(Config) ->
     ?assertEqual(200, Status),
     ?assertEqual(<<"hello">>, Body).
 
+%% A plain CONNECT carries its target in `:authority' and has no `:path'
+%% (RFC 9114 section 4.4). quic 3.4 passes it to the server without the
+%% extended CONNECT setting; the handler sees the target as the path, as
+%% over HTTP/1.1 and HTTP/2.
+plain_connect_target(Config) ->
+    Port = ?config(port, Config),
+    {ok, Conn} = quic_h3:connect(<<"localhost">>, Port, #{verify => verify_none, sync => true}),
+    try
+        {ok, StreamId} = quic_h3:request(
+            Conn,
+            [{<<":method">>, <<"CONNECT">>}, {<<":authority">>, <<"example.com:443">>}],
+            #{end_stream => false}
+        ),
+        ?assertEqual(
+            {200, <<"CONNECT example.com:443">>},
+            connect_response(Conn, StreamId, undefined, <<>>)
+        )
+    after
+        catch quic_h3:close(Conn)
+    end.
+
+connect_response(Conn, StreamId, Status, Acc) ->
+    receive
+        {quic_h3, Conn, {response, StreamId, S, _}} ->
+            connect_response(Conn, StreamId, S, Acc);
+        {quic_h3, Conn, {data, StreamId, Bin, true}} ->
+            {Status, <<Acc/binary, Bin/binary>>};
+        {quic_h3, Conn, {data, StreamId, Bin, false}} ->
+            connect_response(Conn, StreamId, Status, <<Acc/binary, Bin/binary>>);
+        {quic_h3, Conn, {stream_reset, StreamId, Reason}} ->
+            {reset, Reason}
+    after 5000 -> {timeout, Status, Acc}
+    end.
+
 json_response(Config) ->
     {Status, Headers, Body, _} = get(Config, <<"/">>),
     ?assertEqual(200, Status),
@@ -457,6 +493,10 @@ handler_for(early_hints_interim) ->
             103, [{<<"link">>, <<"</app.css>; rel=preload; as=style">>}], R
         ),
         livery_resp:text(200, <<"hinted">>)
+    end;
+handler_for(plain_connect_target) ->
+    fun(R) ->
+        livery_resp:text(200, [livery_req:method(R), <<" ">>, livery_req:path(R)])
     end;
 handler_for(TC) when TC =:= text_response; TC =:= ipv4_ip_with_inet6_flag ->
     fun(_R) -> livery_resp:text(200, <<"hello">>) end;

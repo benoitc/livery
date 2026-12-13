@@ -22,6 +22,7 @@
 
 -export([
     text_response/1,
+    plain_connect_target/1,
     emit_reset_no_disconnect/1,
     json_response/1,
     empty_response/1,
@@ -49,6 +50,7 @@
 all() ->
     [
         text_response,
+        plain_connect_target,
         emit_reset_no_disconnect,
         json_response,
         empty_response,
@@ -251,6 +253,10 @@ handler_for(early_hints_interim) ->
         ),
         livery_resp:text(200, <<"hinted">>)
     end;
+handler_for(plain_connect_target) ->
+    fun(R) ->
+        livery_resp:text(200, [livery_req:method(R), <<" ">>, livery_req:path(R)])
+    end;
 handler_for(text_response) ->
     fun(_R) -> livery_resp:text(200, <<"hello">>) end;
 handler_for(json_response) ->
@@ -325,6 +331,39 @@ handler_for(cancel_on_connection_close) ->
 %% Cases that exercise the adapter directly (no listener traffic).
 handler_for(_TC) ->
     fun(_R) -> livery_resp:text(200, <<"ok">>) end.
+
+%% A plain CONNECT carries its target in `:authority' and has no `:path'
+%% (RFC 9113 section 8.5). The handler sees that target as the path, as
+%% it sees the authority-form target over HTTP/1.1.
+plain_connect_target(Config) ->
+    Port = ?config(port, Config),
+    {ok, Conn} = h2:connect("127.0.0.1", Port, #{transport => tcp}),
+    try
+        {ok, StreamId} = h2:request(
+            Conn,
+            [{<<":method">>, <<"CONNECT">>}, {<<":authority">>, <<"example.com:443">>}],
+            #{}
+        ),
+        ?assertEqual(
+            {200, <<"CONNECT example.com:443">>},
+            connect_response(h2, Conn, StreamId, undefined, <<>>)
+        )
+    after
+        h2:close(Conn)
+    end.
+
+connect_response(Tag, Conn, StreamId, Status, Acc) ->
+    receive
+        {Tag, Conn, {response, StreamId, S, _}} ->
+            connect_response(Tag, Conn, StreamId, S, Acc);
+        {Tag, Conn, {data, StreamId, Bin, true}} ->
+            {Status, <<Acc/binary, Bin/binary>>};
+        {Tag, Conn, {data, StreamId, Bin, false}} ->
+            connect_response(Tag, Conn, StreamId, Status, <<Acc/binary, Bin/binary>>);
+        {Tag, Conn, {stream_reset, StreamId, Reason}} ->
+            {reset, Reason}
+    after 5000 -> {timeout, Status, Acc}
+    end.
 
 %% The handler crashes after its first event. The response has started,
 %% so it cannot become a 500: the stream is reset (RFC 9113 section

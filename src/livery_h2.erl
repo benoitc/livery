@@ -413,7 +413,9 @@ make_handler_fun(Stack, Handler, MaxBody, Config, Transport, Alpn) ->
 ) -> ok.
 serve_request(Conn, StreamId, Method, Path, Headers, Ctx) ->
     #{transport := Transport, alpn := Alpn} = Ctx,
-    {RawPath, RawQuery} = livery_translator:split_query(Path),
+    {RawPath, RawQuery} = livery_translator:split_query(
+        livery_translator:request_target(Method, Path, Headers)
+    ),
     Stream = {Conn, StreamId, Alpn},
     %% Register before anything else: until then h2 grants the client
     %% credit on its own, so the shorter that stretch, the tighter the

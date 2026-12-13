@@ -18,6 +18,7 @@
 
 -export([
     text_response/1,
+    plain_connect_target/1,
     emit_reset_no_disconnect/1,
     json_response/1,
     empty_response/1,
@@ -52,6 +53,7 @@
 all() ->
     [
         text_response,
+        plain_connect_target,
         emit_reset_no_disconnect,
         json_response,
         empty_response,
@@ -229,6 +231,21 @@ sse_crash_resets_stream(Config) ->
     ?assertEqual(nomatch, binary:match(Bytes, <<"500">>)),
     ?assertEqual(nomatch, binary:match(Bytes, <<"internal server error">>)),
     ?assertEqual(nomatch, binary:match(Bytes, <<"\r\n0\r\n\r\n">>)).
+
+%% A plain CONNECT names its target in authority form (RFC 9112 section
+%% 3.2.3). The handler sees it as the path, as it sees `:authority' over
+%% HTTP/2 and HTTP/3.
+plain_connect_target(Config) ->
+    Port = ?config(port, Config),
+    {ok, Sock} = gen_tcp:connect("127.0.0.1", Port, [binary, {active, false}], 5000),
+    ok = gen_tcp:send(
+        Sock, <<"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n">>
+    ),
+    {closed, Bytes} = recv_until_closed(Sock, <<>>),
+    ok = gen_tcp:close(Sock),
+    ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, Bytes),
+    [_Head, Body] = binary:split(Bytes, <<"\r\n\r\n">>),
+    ?assertEqual(<<"CONNECT example.com:443">>, Body).
 
 %% A reset livery issues itself (here emit failing on a file response)
 %% is not a client disconnect: on_disconnect callbacks must not run.
@@ -456,6 +473,10 @@ handler_for(early_hints_before_response) ->
             103, [{<<"link">>, <<"</app.js>; rel=preload; as=script">>}], R
         ),
         livery_resp:text(200, <<"hinted">>)
+    end;
+handler_for(plain_connect_target) ->
+    fun(R) ->
+        livery_resp:text(200, [livery_req:method(R), <<" ">>, livery_req:path(R)])
     end;
 handler_for(text_response) ->
     fun(_R) -> livery_resp:text(200, <<"hello">>) end;

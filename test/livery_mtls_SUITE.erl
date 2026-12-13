@@ -149,6 +149,7 @@ refusal({error, {tls_alert, {certificate_required, _}}}) -> certificate_required
 %% The h2 client reports the alert in either shape, depending on timing.
 refusal({error, {shutdown, {socket_error, Alert}}}) -> refusal({error, Alert});
 refusal({error, {ssl_error, Alert}}) -> refusal({error, Alert});
+refusal({error, {socket_error, Alert}}) -> refusal({error, Alert});
 refusal({error, {peer_closed, transport, ?CERTIFICATE_REQUIRED, _, _}}) -> certificate_required;
 refusal(Other) -> Other.
 
@@ -282,12 +283,22 @@ fetch_h2(Port, ClientOpts, Extra) ->
                 {ok, StreamId} -> collect_h2(Conn, StreamId, <<>>);
                 {error, _} = Error -> Error
             catch
-                exit:Reason -> {error, Reason}
+                exit:Reason -> {error, closed_reason(Conn, Reason)}
             after
                 catch h2:close(Conn)
             end;
         {error, _} = Error ->
             Error
+    end.
+
+%% Over TLS 1.3 the client can finish its handshake before the server's
+%% alert arrives, and the connection can then stop before the request
+%% reaches it (the call exits `noproc'). h2 tells its owner why every
+%% connection closed, so read that instead of the exit.
+closed_reason(Conn, Exit) ->
+    receive
+        {h2, Conn, {closed, Reason}} -> Reason
+    after 1000 -> Exit
     end.
 
 collect_h2(Conn, StreamId, Acc) ->

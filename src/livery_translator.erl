@@ -43,7 +43,7 @@ You do not call it directly.
 
 -include("livery.hrl").
 
--export([serve/2, translate/2, release/1, split_query/1]).
+-export([serve/2, translate/2, release/1, split_query/1, request_target/3]).
 
 -export_type([event/0, opts/0, wire/0]).
 
@@ -162,6 +162,24 @@ release(#livery_req{notifier_pid = Pid, disc_ref = DiscRef}) when is_pid(Pid) ->
     ok;
 release(#livery_req{}) ->
     ok.
+
+-doc """
+The request target an HTTP/2 or HTTP/3 request carries.
+
+A plain CONNECT (one without `:protocol`) has no `:path`: its target is
+`:authority`, the host and port to connect to (RFC 9113 section 8.5,
+RFC 9114 section 4.4). That is what HTTP/1.1 carries as the
+authority-form target, so the handler sees the same path on every
+protocol. Any other request keeps its `:path`.
+""".
+-spec request_target(binary(), binary() | undefined, [{binary(), binary()}]) -> binary().
+request_target(<<"CONNECT">>, Path, Headers) ->
+    case proplists:is_defined(<<":protocol">>, Headers) of
+        true -> Path;
+        false -> proplists:get_value(<<":authority">>, Headers, <<>>)
+    end;
+request_target(_Method, Path, _Headers) ->
+    Path.
 
 -doc "Split a request target into its path and its query string.".
 -spec split_query(binary()) -> {binary(), binary()}.

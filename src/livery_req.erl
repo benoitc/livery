@@ -120,7 +120,13 @@ scheme(#livery_req{scheme = V}) -> V.
 -spec authority(req()) -> binary().
 authority(#livery_req{authority = V}) -> V.
 
--doc "Decoded path portion of the request URI.".
+-doc """
+Decoded path portion of the request URI.
+
+For a plain CONNECT it is the target to connect to, `host:port`, on
+every protocol: the authority-form target over HTTP/1.1, `:authority`
+over HTTP/2 and HTTP/3.
+""".
 -spec path(req()) -> binary().
 path(#livery_req{path = V}) -> V.
 

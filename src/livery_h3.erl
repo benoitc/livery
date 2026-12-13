@@ -498,7 +498,9 @@ make_handler_fun(Stack, Handler, MaxBody, Config) ->
     pid(), non_neg_integer(), binary(), binary(), [{binary(), binary()}], map()
 ) -> ok.
 serve_request(Conn, StreamId, Method, Path, Headers, Ctx) ->
-    {RawPath, RawQuery} = livery_translator:split_query(Path),
+    {RawPath, RawQuery} = livery_translator:split_query(
+        livery_translator:request_target(Method, Path, Headers)
+    ),
     %% Register before anything else: until then quic_h3 grants the
     %% client credit on its own, so the shorter that stretch, the tighter
     %% the flow control. Building the request asks the connection for the

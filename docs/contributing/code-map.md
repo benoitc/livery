@@ -33,7 +33,7 @@ drain.
 
 | Modules | Tests |
 |---|---|
-| `livery` (the facade), `livery_service`, `livery_service_guard`, `livery_drain`, `livery_tls`, `livery_inet`, `livery_app`, `livery_sup` | `livery_service_SUITE`, `livery_drain_tests`, `livery_tls_tests`, `livery_alpn_SUITE`, `livery_e2e_SUITE` |
+| `livery` (the facade), `livery_service`, `livery_service_guard`, `livery_drain`, `livery_tls`, `livery_inet`, `livery_app`, `livery_sup` | `livery_service_SUITE`, `livery_drain_tests`, `livery_tls_tests`, `livery_inet_tests`, `livery_alpn_SUITE`, `livery_e2e_SUITE` |
 
 ## Adapters
 

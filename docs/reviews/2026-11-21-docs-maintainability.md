@@ -4,6 +4,37 @@ Review of `main` at 96be7aa (after 0.14.1, with #122 and #123 merged; #124
 open), made on 2026-11-21 before the next release. It is the first review
 of Livery; the next one updates this file. Nothing in `src/` was changed.
 
+## Update before 0.17.0
+
+Rechecked on 2026-12-13 on `main` at 8f02329 (#131 merged), with #132
+(quic 3.4.0, webtransport 0.5.15, hackney 4.13.2, and a plain CONNECT
+fix) in review. 98 modules, about 15,800 lines without comments; the
+largest are `livery_multipart` (520), `livery_resp` (504),
+`livery_auth_login` (493) and `livery` (468, down from 511 since file
+emission moved out of `emit_body/7`). All 55 guides, 9 concept pages and
+9 contributor pages are in the docs index and the sidebar, and all 98
+modules are in a sidebar group.
+
+What #131 set out to do holds. Two small findings since:
+
+1. The code map's "service and its listeners" row lists `livery_inet`
+   but not `test/livery_inet_tests.erl`, added by #131. Primary problem:
+   navigation. A one-line fix.
+2. #132 makes a plain CONNECT reach the handler with `host:port` as its
+   path on every protocol. HTTP/2 and HTTP/3 have a test each
+   (`plain_connect_target`); HTTP/1.1, which already behaved this way,
+   has none, and the parity suite has no CONNECT case, so nothing holds
+   the three together. Primary problem: tests, not docs. A case in
+   `livery_h1_SUITE` closes it; a parity case would need a raw client
+   per protocol.
+
+The behaviour itself is documented in `livery_req:path/1` and in the
+CHANGELOG; no guide covers tunnels, and none is needed for this release.
+
+Recommendation for this release: neither blocks it. The maintainer chose
+to fix both before 0.17.0, in #132: the code map lists
+`livery_inet_tests`, and `livery_h1_SUITE` has `plain_connect_target`.
+
 ## Implemented after 0.16.1
 
 The maintainer answered questions 1 to 4 of section 13 on 2026-12-12 and

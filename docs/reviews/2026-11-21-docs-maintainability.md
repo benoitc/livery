@@ -4,6 +4,27 @@ Review of `main` at 96be7aa (after 0.14.1, with #122 and #123 merged; #124
 open), made on 2026-11-21 before the next release. It is the first review
 of Livery; the next one updates this file. Nothing in `src/` was changed.
 
+## Update before 0.17.1
+
+Rechecked on 2026-12-14 on `main` at 5a2c928 (0.17.0), with the
+erlang_ws 0.7.0 bump in review. Since the update before 0.17.0, only the
+0.17.0 release commit merged: the CHANGELOG and the version, nothing in
+`src/` or `docs/`. Still 98 modules, 55 guides, and 18 concept and
+contributor pages, all reachable from the docs index and the sidebar.
+
+erlang_ws 0.7.0 fixes its client for hosts that have only IPv6
+addresses and adds embedder docs on its side. Livery's server path does
+not use that client, and no Livery page describes the behaviour that
+changed, so no page needs updating. The two pages that name erlang_ws,
+`docs/guides/serve-websockets.md` and
+`docs/contributing/bump-a-wire-library.md`, name no version.
+
+No new finding. Still open, unchanged: the two items in
+`docs/features.md` (an external HTTP/3 benchmark client, Front-Channel
+Logout).
+
+Recommendation for this release: nothing needs fixing first.
+
 ## Update before 0.17.0
 
 Rechecked on 2026-12-13 on `main` at 8f02329 (#131 merged), with #132

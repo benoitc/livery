@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Livery now uses erlang_ws 0.7.0. The WebSocket client can now connect
+  to a host that has only IPv6 addresses.
+
 ## [0.17.0] - 2026-12-13
 
 Livery moves to quic 3.4.0, webtransport 0.5.15 and hackney 4.13.2,

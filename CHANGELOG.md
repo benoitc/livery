@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-15
+
+A dependency update: the WebSocket client from erlang_ws can now reach
+hosts that have only IPv6 addresses.
+
 ### Changed
 
 - Livery now uses erlang_ws 0.7.0. The WebSocket client can now connect

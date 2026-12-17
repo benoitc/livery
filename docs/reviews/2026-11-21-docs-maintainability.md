@@ -4,6 +4,46 @@ Review of `main` at 96be7aa (after 0.14.1, with #122 and #123 merged; #124
 open), made on 2026-11-21 before the next release. It is the first review
 of Livery; the next one updates this file. Nothing in `src/` was changed.
 
+## Update before 0.17.2
+
+Rechecked on 2026-12-17 on `main` at 290f324 (#134, hackney 4.14.2),
+and again on 2026-12-18 at ebffae9 (#135, hackney 4.15.0). Since the
+update before 0.17.1, only the 0.17.1 release and the two hackney bumps
+merged: `rebar.config` and the CHANGELOG, nothing in `src/` or
+`docs/`. Still 98 modules, 55 guides, and 18 concept and
+contributor pages, all reachable from the docs index and the sidebar.
+
+hackney 4.14.1 ships a new CA bundle that no longer trusts five roots,
+so some services will need to trust a CA themselves. Two findings
+follow from that:
+
+1. The Unreleased CHANGELOG entry says to "give that CA in the hackney
+   `ssl_options`". Read literally, that pins the client to that one CA:
+   hackney replaces its whole bundle when `cacerts` or `cacertfile` is
+   given, so every other host the client calls stops verifying. The
+   entry should say to add the CA to hackney's bundle. Primary problem:
+   documentation. A wording fix when the release section is written.
+2. `docs/guides/make-http-requests.md` shows `ssl_options` only with
+   `verify_peer`, and no page says how to trust a CA outside the
+   default bundle (a private CA, or a root the bundle dropped), nor that
+   giving one replaces the bundle. A short "Trust another CA" part
+   under "Protocols and the transport", with the bundle kept and the
+   CA added, closes it. Primary problem: documentation.
+
+hackney 4.15.0 honours a `Host` header you set over HTTP/2 and HTTP/3
+too. Livery's client never sets `Host` itself, and no page says it was
+ignored, so no page needs updating. Nothing else hackney changed is
+described in a Livery page: the client passes hackney's errors through,
+and no page lists them.
+
+Still open, unchanged: the two items in `docs/features.md` (an external
+HTTP/3 benchmark client, Front-Channel Logout).
+
+Recommendation for this release: fix 1 before the release, since the
+release notes reuse that text. 2 can go with it or wait. The maintainer
+asked for the release without choosing; 1 is fixed in the 0.17.2
+release section, 2 is still open.
+
 ## Update before 0.17.1
 
 Rechecked on 2026-12-14 on `main` at 5a2c928 (0.17.0), with the

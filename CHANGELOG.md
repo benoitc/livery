@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.2] - 2026-12-18
+
+A dependency update: Livery moves to hackney 4.15.0, which makes the
+outbound client stricter about TLS and malformed responses, honours a
+`Host` header you set on every protocol, and trusts a smaller set of
+certificate authorities.
+
 ### Changed
 
 - Livery now uses hackney 4.15.0 for outbound requests. HTTPS to a host
@@ -26,7 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The trusted CA bundle is now Mozilla's of 2026-12-03: Buypass Class 2
   and 3, QuoVadis Root CA 1 G3 and 3 G3, and Certigna Root CA are no
   longer trusted by default. A service that calls a host using one of
-  them has to give that CA in the hackney `ssl_options` of the client.
+  them has to add that CA to the bundle in the client's hackney
+  `ssl_options`. Giving that CA alone replaces the bundle, and every
+  other host the client calls would then fail verification.
 
 ## [0.17.1] - 2026-12-15
 

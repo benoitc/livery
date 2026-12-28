@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Lowered per-request CPU and allocation overhead across request and
+  response building, static route lookup, middleware dispatch,
+  `livery_compress`, `livery_ext` form and header extractors,
+  `livery_cors`, `livery_etag`, `livery_security_headers`,
+  `livery_multipart`, and `livery_static`. Public APIs and behaviour are
+  unchanged.
+
 ## [0.17.2] - 2026-12-18
 
 A dependency update: Livery moves to hackney 4.15.0, which makes the

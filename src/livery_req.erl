@@ -177,7 +177,7 @@ header(Name, Req) -> header(Name, Req, undefined).
 -doc "First value for a header, falling back to `Default`.".
 -spec header(header_name(), req(), Default) -> header_value() | Default.
 header(Name, #livery_req{headers = Hs}, Default) ->
-    LName = lowercase(Name),
+    LName = livery_ascii:lowercase(Name),
     case lists:keyfind(LName, 1, Hs) of
         {_, V} -> V;
         false -> Default
@@ -191,31 +191,30 @@ returns them in wire order.
 """.
 -spec headers_all(header_name(), req()) -> [header_value()].
 headers_all(Name, #livery_req{headers = Hs}) ->
-    LName = lowercase(Name),
+    LName = livery_ascii:lowercase(Name),
     [V || {N, V} <- Hs, N =:= LName].
 
 -doc "True if the header is present at least once.".
 -spec has_header(header_name(), req()) -> boolean().
 has_header(Name, #livery_req{headers = Hs}) ->
-    LName = lowercase(Name),
+    LName = livery_ascii:lowercase(Name),
     lists:keyfind(LName, 1, Hs) =/= false.
 
 -doc "Replace (or insert) a header.".
 -spec set_header(header_name(), header_value(), req()) -> req().
 set_header(Name, Value, #livery_req{headers = Hs} = Req) ->
-    LName = lowercase(Name),
-    Hs1 = lists:keystore(LName, 1, delete_all(LName, Hs), {LName, Value}),
-    Req#livery_req{headers = Hs1}.
+    LName = livery_ascii:lowercase(Name),
+    Req#livery_req{headers = replace_header(LName, Value, Hs)}.
 
 -doc "Append a header even if one with this name exists.".
 -spec append_header(header_name(), header_value(), req()) -> req().
 append_header(Name, Value, #livery_req{headers = Hs} = Req) ->
-    Req#livery_req{headers = Hs ++ [{lowercase(Name), Value}]}.
+    Req#livery_req{headers = Hs ++ [{livery_ascii:lowercase(Name), Value}]}.
 
 -doc "Remove every header with this name.".
 -spec delete_header(header_name(), req()) -> req().
 delete_header(Name, #livery_req{headers = Hs} = Req) ->
-    Req#livery_req{headers = delete_all(lowercase(Name), Hs)}.
+    Req#livery_req{headers = delete_all(livery_ascii:lowercase(Name), Hs)}.
 
 %%====================================================================
 %% Router bindings
@@ -389,24 +388,16 @@ disconnect_tag() ->
 -spec normalize_headers([{header_name(), header_value()}]) ->
     [{header_name(), header_value()}].
 normalize_headers(Hs) ->
-    [{lowercase(N), V} || {N, V} <- Hs].
+    [{livery_ascii:lowercase(N), V} || {N, V} <- Hs].
 
--spec lowercase(binary()) -> binary().
-lowercase(Bin) when is_binary(Bin) ->
-    %% Fast path: ASCII-only header names. Fall back to string:lowercase
-    %% for the rare cases where a header name carries non-ASCII bytes.
-    case is_lower_ascii(Bin) of
-        true -> Bin;
-        false -> iolist_to_binary(string:lowercase(Bin))
-    end.
-
--spec is_lower_ascii(binary()) -> boolean().
-is_lower_ascii(<<>>) -> true;
-is_lower_ascii(<<C, Rest/binary>>) when C >= $a, C =< $z -> is_lower_ascii(Rest);
-is_lower_ascii(<<C, Rest/binary>>) when C >= $0, C =< $9 -> is_lower_ascii(Rest);
-is_lower_ascii(<<$-, Rest/binary>>) -> is_lower_ascii(Rest);
-is_lower_ascii(<<$:, Rest/binary>>) -> is_lower_ascii(Rest);
-is_lower_ascii(_) -> false.
+-spec replace_header(header_name(), header_value(), [{header_name(), header_value()}]) ->
+    [{header_name(), header_value()}].
+replace_header(LName, Value, []) ->
+    [{LName, Value}];
+replace_header(LName, Value, [{LName, _} | Rest]) ->
+    [{LName, Value} | delete_all(LName, Rest)];
+replace_header(LName, Value, [KV | Rest]) ->
+    [KV | replace_header(LName, Value, Rest)].
 
 -spec delete_all(binary(), [{binary(), term()}]) -> [{binary(), term()}].
 delete_all(Key, L) ->

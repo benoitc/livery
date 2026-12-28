@@ -34,6 +34,10 @@ static_wins_over_param_test() ->
         {ok, users_new, _, _},
         livery_router:match(<<"GET">>, <<"/users/new">>, R)
     ),
+    ?assertEqual(
+        {error, {method_not_allowed, [<<"GET">>]}},
+        livery_router:match(<<"POST">>, <<"/users/new">>, R)
+    ),
     ?assertMatch(
         {ok, user_show, #{<<"id">> := <<"42">>}, _},
         livery_router:match(<<"GET">>, <<"/users/42">>, R)

@@ -485,7 +485,8 @@ copy_keys([K | Rest], Src, Dst) ->
         ) -> ok
     ).
 make_handler_fun(Stack, Handler, MaxBody, Config) ->
-    Ctx = #{stack => Stack, handler => Handler, max_body => MaxBody, config => Config},
+    Compiled = livery_middleware:compile(Stack, Handler),
+    Ctx = #{stack => [], handler => Compiled, max_body => MaxBody, config => Config},
     fun(Conn, StreamId, Method, Path, Headers) ->
         serve_request(Conn, StreamId, Method, Path, Headers, Ctx)
     end.
@@ -553,18 +554,26 @@ classify(_StreamId, _Event) -> ignore.
     [{binary(), binary()}]
 ) -> livery_req:req().
 build_req(Conn, StreamId, Method, Path, Headers) ->
-    livery_req:new(#{
-        protocol => h3,
-        method => Method,
+    %% RFC 9114 section 4.2 enforces lowercase header names on the wire.
+    #livery_req{
+        protocol = h3,
+        method = Method,
         %% HTTP/3 always runs over TLS.
-        scheme => proplists:get_value(<<":scheme">>, Headers, <<"https">>),
-        authority => proplists:get_value(<<":authority">>, Headers, <<>>),
-        path => Path,
-        headers => Headers,
-        adapter => ?MODULE,
-        stream => {Conn, StreamId},
-        engine_pid => Conn,
-        peer => h3_peer(Conn),
+        scheme = header_value(<<":scheme">>, Headers, <<"https">>),
+        authority = header_value(<<":authority">>, Headers, <<>>),
+        path = Path,
+        headers = Headers,
+        adapter = ?MODULE,
+        stream = {Conn, StreamId},
+        engine_pid = Conn,
+        peer = h3_peer(Conn),
         %% HTTP/3 always runs over TLS, so the map is always there.
-        tls => livery_tls:peer(fun() -> quic:peercert(quic_h3:get_quic_conn(Conn)) end)
-    }).
+        tls = livery_tls:peer(fun() -> quic:peercert(quic_h3:get_quic_conn(Conn)) end)
+    }.
+
+-spec header_value(binary(), [{binary(), binary()}], binary()) -> binary().
+header_value(Name, Headers, Default) ->
+    case lists:keyfind(Name, 1, Headers) of
+        {_, Value} -> Value;
+        false -> Default
+    end.

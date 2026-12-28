@@ -119,6 +119,24 @@ wrap_maps_exception_to_response_test() ->
     ?assertEqual(500, livery_resp:status(Resp)),
     ?assertEqual(<<"caught-error">>, iolist_to_binary(body(Resp))).
 
+compile_matches_run_order_and_mfa_test() ->
+    Stack = [
+        {livery_middleware_tests_sample, #{tag => <<"t">>}},
+        fun(R, Next) ->
+            R1 = livery_req:set_meta(step, [second | livery_req:meta(step, R, [])], R),
+            Next(R1)
+        end
+    ],
+    Handler = fun(R) ->
+        livery_resp:text(200, livery_req:meta(tag, R))
+    end,
+    Compiled = livery_middleware:compile(Stack, Handler),
+    Resp = Compiled(req()),
+    ?assertEqual(<<"t">>, iolist_to_binary(body(Resp))),
+    ?assertEqual(<<"t">>, header(Resp, <<"x-tag">>)),
+    MfaCompiled = livery_middleware:compile([], {?MODULE, handle_ok}),
+    ?assertEqual(200, livery_resp:status(MfaCompiled(req()))).
+
 %%====================================================================
 %% Helpers
 %%====================================================================

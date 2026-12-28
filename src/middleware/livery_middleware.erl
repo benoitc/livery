@@ -26,6 +26,7 @@ transform the response after, or both.
 
 -export([
     run/3,
+    compile/2,
     before/1,
     after_response/1,
     wrap/1,
@@ -63,6 +64,29 @@ run([], Handler, Req) ->
 run([Entry | Rest], Handler, Req) ->
     Next = fun(R) -> run(Rest, Handler, R) end,
     call_entry(Entry, Req, Next).
+
+-doc """
+Pre-compose a fixed middleware stack and handler into one handler fun.
+
+Avoids allocating intermediate `Next` closures on every request when a
+listener or router runs a fixed stack. Calling the returned fun behaves
+identically to `run(Stack, Handler, Req)`.
+""".
+-spec compile(stack(), handler()) -> fun((req()) -> resp()).
+compile(Stack, Handler) ->
+    lists:foldr(fun wrap_entry/2, wrap_handler(Handler), Stack).
+
+-spec wrap_handler(handler()) -> fun((req()) -> resp()).
+wrap_handler(Fun) when is_function(Fun, 1) ->
+    Fun;
+wrap_handler({Mod, Fun}) when is_atom(Mod), is_atom(Fun) ->
+    fun Mod:Fun/1.
+
+-spec wrap_entry(entry(), next()) -> fun((req()) -> resp()).
+wrap_entry({Mod, State}, Next) when is_atom(Mod) ->
+    fun(Req) -> Mod:call(Req, Next, State) end;
+wrap_entry(Fun, Next) when is_function(Fun, 2) ->
+    fun(Req) -> Fun(Req, Next) end.
 
 %%====================================================================
 %% Sugar
@@ -152,15 +176,19 @@ with_emit_hooks(Fun) ->
     after
         Hooks = get(?EMIT_HOOKS),
         restore(Outer),
-        [
-            try
-                H()
-            catch
-                _:_ -> ok
-            end
-         || H <- Hooks
-        ]
+        run_hooks(Hooks)
     end.
+
+-spec run_hooks([fun(() -> term())]) -> ok.
+run_hooks([]) ->
+    ok;
+run_hooks([Hook | Rest]) ->
+    try
+        Hook()
+    catch
+        _:_ -> ok
+    end,
+    run_hooks(Rest).
 
 restore(undefined) -> erase(?EMIT_HOOKS);
 restore(Outer) -> put(?EMIT_HOOKS, Outer).

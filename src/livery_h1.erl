@@ -499,9 +499,10 @@ copy_keys([K | Rest], Src, Dst) ->
         ) -> ok
     ).
 make_handler_fun(Stack, Handler, MaxBody, Config, Transport, Alpn) ->
+    Compiled = livery_middleware:compile(Stack, Handler),
     Ctx = #{
-        stack => Stack,
-        handler => Handler,
+        stack => [],
+        handler => Compiled,
         max_body => MaxBody,
         config => Config,
         transport => Transport,
@@ -560,28 +561,29 @@ classify(_Event) -> ignore.
     tcp | ssl
 ) -> livery_req:req().
 build_req({Conn, _StreamId, _Alpn} = Stream, Method, Path, Headers, Transport) ->
-    livery_req:new(#{
-        protocol => h1,
-        method => Method,
-        scheme => scheme(Transport),
-        authority => host(Headers),
-        path => Path,
-        headers => Headers,
-        adapter => ?MODULE,
-        stream => Stream,
-        engine_pid => Conn,
-        peer => conn_peer(Conn),
-        tls => tls_info(Conn, Transport)
-    }).
+    %% `h1_parse_erl` already lowercases every header name on the wire.
+    #livery_req{
+        protocol = h1,
+        method = Method,
+        scheme = scheme(Transport),
+        authority = host(Headers),
+        path = Path,
+        headers = Headers,
+        adapter = ?MODULE,
+        stream = Stream,
+        engine_pid = Conn,
+        peer = conn_peer(Conn),
+        tls = tls_info(Conn, Transport)
+    }.
 
 scheme(ssl) -> <<"https">>;
 scheme(_) -> <<"http">>.
 
 %% HTTP/1.1 carries the authority in `Host' (RFC 9112 3.2).
 host(Headers) ->
-    case [V || {K, V} <- Headers, string:lowercase(K) =:= <<"host">>] of
-        [Host | _] -> Host;
-        [] -> <<>>
+    case lists:keyfind(<<"host">>, 1, Headers) of
+        {_, Host} -> Host;
+        false -> <<>>
     end.
 
 %% `undefined' marks a plaintext listener, which the WebSocket handoff

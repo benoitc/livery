@@ -132,8 +132,9 @@ read(#reader{error = E} = R, _Timeout) when E =/= undefined ->
 read(#reader{ref = Ref} = R, Timeout) ->
     receive
         {livery_body, Ref, {data, Chunk}} ->
-            ok = credit(R, Chunk),
-            counted(Chunk, R);
+            Size = chunk_size(Chunk),
+            ok = credit(R, Size),
+            counted(Chunk, Size, R);
         {livery_body, Ref, eof} ->
             {done, R#reader{ended = true}};
         {livery_body, Ref, {trailers, Hs}} ->
@@ -148,20 +149,25 @@ read(#reader{ref = Ref} = R, Timeout) ->
     end.
 
 %% Give back the flow-control credit for a chunk the handler now holds.
--spec credit(reader(), iodata()) -> ok.
-credit(#reader{source = Pid, ref = Ref}, Chunk) when is_pid(Pid) ->
-    Pid ! {livery_body_demand, Ref, iolist_size(Chunk)},
+-spec credit(reader(), non_neg_integer()) -> ok.
+credit(#reader{source = Pid, ref = Ref}, Size) when is_pid(Pid) ->
+    Pid ! {livery_body_demand, Ref, Size},
     ok;
-credit(#reader{}, _Chunk) ->
+credit(#reader{}, _Size) ->
     ok.
 
-counted(Chunk, #reader{max = Max, seen = Seen} = R) ->
-    case Seen + iolist_size(Chunk) of
+-spec counted(iodata(), non_neg_integer(), reader()) -> read_result().
+counted(Chunk, Size, #reader{max = Max, seen = Seen} = R) ->
+    case Seen + Size of
         Total when is_integer(Max), Total > Max ->
             {error, body_too_large, R#reader{seen = Total, error = body_too_large}};
         Total ->
             {ok, Chunk, R#reader{seen = Total}}
     end.
+
+-spec chunk_size(iodata()) -> non_neg_integer().
+chunk_size(Bin) when is_binary(Bin) -> byte_size(Bin);
+chunk_size(Io) -> iolist_size(Io).
 
 -doc """
 Drain the entire body, returning the concatenated bytes.
@@ -193,7 +199,7 @@ read_all(R, Timeout, Max) ->
 read_all_loop(R, Timeout, Max, Seen, Acc) ->
     case read(R, Timeout) of
         {ok, Chunk, R1} ->
-            Seen1 = Seen + iolist_size(Chunk),
+            Seen1 = Seen + chunk_size(Chunk),
             case is_integer(Max) andalso Seen1 > Max of
                 true ->
                     E = {limit, max_size},
@@ -202,10 +208,15 @@ read_all_loop(R, Timeout, Max, Seen, Acc) ->
                     read_all_loop(R1, Timeout, Max, Seen1, [Chunk | Acc])
             end;
         {done, R1} ->
-            {ok, iolist_to_binary(lists:reverse(Acc)), R1};
+            {ok, assemble(Acc), R1};
         {error, E, R1} ->
             {error, E, R1}
     end.
+
+-spec assemble([iodata()]) -> binary().
+assemble([]) -> <<>>;
+assemble([Bin]) when is_binary(Bin) -> Bin;
+assemble(Acc) -> iolist_to_binary(lists:reverse(Acc)).
 
 -doc "Drop the remainder of the body.".
 -spec discard(reader()) -> {ok, reader()}.
@@ -261,7 +272,7 @@ account(aborted, _Chunk, _Max) ->
 account(_Bytes, _Chunk, infinity) ->
     {ok, 0};
 account(Bytes, Chunk, Max) ->
-    Total = Bytes + iolist_size(Chunk),
+    Total = Bytes + chunk_size(Chunk),
     case Total > Max of
         true -> over;
         false -> {ok, Total}

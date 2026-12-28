@@ -163,19 +163,18 @@ with_status(Status, Resp) -> Resp#livery_resp{status = Status}.
 -doc "Replace (or insert) a header. Names are matched case-insensitively.".
 -spec with_header(header_name(), header_value(), resp()) -> resp().
 with_header(Name, Value, #livery_resp{headers = Hs} = Resp) ->
-    LName = lowercase(Name),
-    Hs1 = lists:keystore(LName, 1, delete_all(LName, Hs), {LName, Value}),
-    Resp#livery_resp{headers = Hs1}.
+    LName = livery_ascii:lowercase(Name),
+    Resp#livery_resp{headers = replace_header(LName, Value, Hs)}.
 
 -doc "Append a header even when one with this name exists.".
 -spec append_header(header_name(), header_value(), resp()) -> resp().
 append_header(Name, Value, #livery_resp{headers = Hs} = Resp) ->
-    Resp#livery_resp{headers = Hs ++ [{lowercase(Name), Value}]}.
+    Resp#livery_resp{headers = Hs ++ [{livery_ascii:lowercase(Name), Value}]}.
 
 -doc "Remove every header with this name.".
 -spec delete_header(header_name(), resp()) -> resp().
 delete_header(Name, #livery_resp{headers = Hs} = Resp) ->
-    Resp#livery_resp{headers = delete_all(lowercase(Name), Hs)}.
+    Resp#livery_resp{headers = delete_all(livery_ascii:lowercase(Name), Hs)}.
 
 -doc """
 Attach trailers.
@@ -247,20 +246,27 @@ with_early_response_drain(Drain, Resp) ->
 
 -doc "`text/plain; charset=utf-8` response.".
 -spec text(100..599, iodata()) -> resp().
-text(Status, Body) -> text(Status, [], Body).
+text(Status, Body) ->
+    #livery_resp{
+        status = Status,
+        headers = [{<<"content-type">>, <<"text/plain; charset=utf-8">>}],
+        body = {full, Body}
+    }.
 
 -doc "`text/2` with extra headers.".
 -spec text(100..599, [{header_name(), header_value()}], iodata()) -> resp().
+text(Status, [], Body) ->
+    text(Status, Body);
 text(Status, ExtraHeaders, Body) ->
-    new(
-        Status,
-        with_default(
+    #livery_resp{
+        status = Status,
+        headers = with_default(
             <<"content-type">>,
             <<"text/plain; charset=utf-8">>,
             ExtraHeaders
         ),
-        {full, Body}
-    ).
+        body = {full, Body}
+    }.
 
 -doc "`text/3` with response options (e.g. `early_response_drain`).".
 -spec text(100..599, [{header_name(), header_value()}], iodata(), resp_opts()) -> resp().
@@ -269,20 +275,27 @@ text(Status, ExtraHeaders, Body, Opts) ->
 
 -doc "`text/html; charset=utf-8` response.".
 -spec html(100..599, iodata()) -> resp().
-html(Status, Body) -> html(Status, [], Body).
+html(Status, Body) ->
+    #livery_resp{
+        status = Status,
+        headers = [{<<"content-type">>, <<"text/html; charset=utf-8">>}],
+        body = {full, Body}
+    }.
 
 -doc "`html/2` with extra headers.".
 -spec html(100..599, [{header_name(), header_value()}], iodata()) -> resp().
+html(Status, [], Body) ->
+    html(Status, Body);
 html(Status, ExtraHeaders, Body) ->
-    new(
-        Status,
-        with_default(
+    #livery_resp{
+        status = Status,
+        headers = with_default(
             <<"content-type">>,
             <<"text/html; charset=utf-8">>,
             ExtraHeaders
         ),
-        {full, Body}
-    ).
+        body = {full, Body}
+    }.
 
 -doc """
 Wrap pre-encoded JSON bytes as a response.
@@ -292,20 +305,27 @@ Higher-level helpers plugging in `thoas` or `jsx` can sit on top
 of this builder.
 """.
 -spec json(100..599, iodata()) -> resp().
-json(Status, Body) -> json(Status, [], Body).
+json(Status, Body) ->
+    #livery_resp{
+        status = Status,
+        headers = [{<<"content-type">>, <<"application/json">>}],
+        body = {full, Body}
+    }.
 
 -doc "`json/2` with extra headers.".
 -spec json(100..599, [{header_name(), header_value()}], iodata()) -> resp().
+json(Status, [], Body) ->
+    json(Status, Body);
 json(Status, ExtraHeaders, Body) ->
-    new(
-        Status,
-        with_default(
+    #livery_resp{
+        status = Status,
+        headers = with_default(
             <<"content-type">>,
             <<"application/json">>,
             ExtraHeaders
         ),
-        {full, Body}
-    ).
+        body = {full, Body}
+    }.
 
 -doc """
 `json/3` with response options.
@@ -321,7 +341,7 @@ json(Status, ExtraHeaders, Body, Opts) ->
 -doc "Headers-only response.".
 -spec empty(100..599) -> resp().
 empty(Status) ->
-    new(Status, [], empty).
+    #livery_resp{status = Status, headers = [], body = empty}.
 
 -doc """
 Streaming chunked response.
@@ -409,11 +429,11 @@ from_decision({full, Status, Headers, Body}) ->
     [{header_name(), header_value()}]
 ) -> [{header_name(), header_value()}].
 merge_under(Lower, Higher) ->
-    Names = [string:lowercase(K) || {K, _} <- Higher],
+    Names = [livery_ascii:lowercase(K) || {K, _} <- Higher],
     Extra = [
         KV
      || {K, _} = KV <- Lower,
-        not lists:member(string:lowercase(K), Names)
+        not lists:member(livery_ascii:lowercase(K), Names)
     ],
     Higher ++ Extra.
 
@@ -545,33 +565,28 @@ apply_opts(Resp, Opts) ->
     [{header_name(), header_value()}]
 ) ->
     [{header_name(), header_value()}].
-with_default(Name, Default, Headers) ->
-    LName = lowercase(Name),
+with_default(LName, Default, Headers) ->
     Normalized = normalize_headers(Headers),
-    case lists:keyfind(LName, 1, Normalized) of
-        {_, _} -> Normalized;
+    case lists:keymember(LName, 1, Normalized) of
+        true -> Normalized;
         false -> [{LName, Default} | Normalized]
     end.
 
 -spec normalize_headers([{header_name(), header_value()}]) ->
     [{header_name(), header_value()}].
+normalize_headers([]) ->
+    [];
 normalize_headers(Hs) ->
-    [{lowercase(N), V} || {N, V} <- Hs].
+    [{livery_ascii:lowercase(N), V} || {N, V} <- Hs].
 
--spec lowercase(binary()) -> binary().
-lowercase(Bin) when is_binary(Bin) ->
-    case is_lower_ascii(Bin) of
-        true -> Bin;
-        false -> iolist_to_binary(string:lowercase(Bin))
-    end.
-
--spec is_lower_ascii(binary()) -> boolean().
-is_lower_ascii(<<>>) -> true;
-is_lower_ascii(<<C, Rest/binary>>) when C >= $a, C =< $z -> is_lower_ascii(Rest);
-is_lower_ascii(<<C, Rest/binary>>) when C >= $0, C =< $9 -> is_lower_ascii(Rest);
-is_lower_ascii(<<$-, Rest/binary>>) -> is_lower_ascii(Rest);
-is_lower_ascii(<<$:, Rest/binary>>) -> is_lower_ascii(Rest);
-is_lower_ascii(_) -> false.
+-spec replace_header(header_name(), header_value(), [{header_name(), header_value()}]) ->
+    [{header_name(), header_value()}].
+replace_header(LName, Value, []) ->
+    [{LName, Value}];
+replace_header(LName, Value, [{LName, _} | Rest]) ->
+    [{LName, Value} | delete_all(LName, Rest)];
+replace_header(LName, Value, [KV | Rest]) ->
+    [KV | replace_header(LName, Value, Rest)].
 
 -spec delete_all(binary(), [{binary(), term()}]) -> [{binary(), term()}].
 delete_all(Key, L) ->

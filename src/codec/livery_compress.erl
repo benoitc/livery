@@ -46,25 +46,40 @@ to get a strong tag computed over the bytes actually sent.
 
 -export([call/3]).
 
+-define(DEFAULT_MIN_SIZE, 1024).
+-define(DEFAULT_TYPES, [
+    <<"text/">>,
+    <<"application/json">>,
+    <<"application/javascript">>,
+    <<"application/xml">>,
+    <<"application/xhtml+xml">>,
+    <<"image/svg+xml">>,
+    <<"application/wasm">>,
+    <<"application/x-ndjson">>
+]).
+
 -doc "Compress the downstream response when the client accepts a codec.".
 -spec call(livery_req:req(), livery_middleware:next(), map() | undefined) ->
     livery_resp:resp().
 call(Req, Next, State) ->
-    Cfg = config(State),
     Resp = Next(Req),
-    case eligible(Resp, Cfg) of
+    case eligible(Resp, State) of
         false ->
             Resp;
         true ->
-            Resp1 = append_vary(<<"Accept-Encoding">>, Resp),
+            Resp1 = append_vary(<<"Accept-Encoding">>, <<"accept-encoding">>, Resp),
             Accept = livery_req:header(<<"accept-encoding">>, Req, <<>>),
-            case choose(Accept, maps:get(codecs, Cfg)) of
+            case choose(Accept, codecs(State)) of
                 identity ->
                     Resp1;
                 {ok, Codec} ->
                     apply_codec(Codec, Resp1);
                 not_acceptable ->
-                    append_vary(<<"Accept-Encoding">>, livery_resp:text(406, <<"not acceptable">>))
+                    append_vary(
+                        <<"Accept-Encoding">>,
+                        <<"accept-encoding">>,
+                        livery_resp:text(406, <<"not acceptable">>)
+                    )
             end
     end.
 
@@ -72,34 +87,34 @@ call(Req, Next, State) ->
 %% Eligibility
 %%====================================================================
 
--spec eligible(livery_resp:resp(), map()) -> boolean().
-eligible(Resp, Cfg) ->
+-spec eligible(livery_resp:resp(), map() | undefined) -> boolean().
+eligible(Resp, State) ->
     not has_content_encoding(Resp) andalso
-        body_eligible(livery_resp:body(Resp), Cfg) andalso
-        type_compressible(Resp, Cfg).
+        body_eligible(livery_resp:body(Resp), State) andalso
+        type_compressible(Resp, State).
 
 -spec has_content_encoding(livery_resp:resp()) -> boolean().
 has_content_encoding(Resp) ->
     lists:keymember(<<"content-encoding">>, 1, livery_resp:headers(Resp)).
 
--spec body_eligible(livery_resp:body(), map()) -> boolean().
-body_eligible({full, Body}, Cfg) ->
-    iolist_size(Body) >= maps:get(min_size, Cfg);
-body_eligible({chunked, _Producer}, _Cfg) ->
+-spec body_eligible(livery_resp:body(), map() | undefined) -> boolean().
+body_eligible({full, Body}, State) ->
+    iolist_size(Body) >= min_size(State);
+body_eligible({chunked, _Producer}, _State) ->
     true;
-body_eligible(_Other, _Cfg) ->
+body_eligible(_Other, _State) ->
     false.
 
--spec type_compressible(livery_resp:resp(), map()) -> boolean().
-type_compressible(Resp, Cfg) ->
+-spec type_compressible(livery_resp:resp(), map() | undefined) -> boolean().
+type_compressible(Resp, State) ->
     case content_type(Resp) of
         undefined ->
             false;
         Value ->
-            Norm = normalize_ct(Value),
+            Norm = livery_ascii:media_type(Value),
             lists:any(
                 fun(Prefix) -> is_prefix(Prefix, Norm) end,
-                maps:get(types, Cfg)
+                types(State)
             )
     end.
 
@@ -109,12 +124,6 @@ content_type(Resp) ->
         {_, Value} -> Value;
         false -> undefined
     end.
-
--spec normalize_ct(binary()) -> binary().
-normalize_ct(Value) ->
-    Lower = iolist_to_binary(string:lowercase(Value)),
-    [Main | _] = binary:split(Lower, <<";">>),
-    iolist_to_binary(string:trim(Main)).
 
 -spec is_prefix(binary(), binary()) -> boolean().
 is_prefix(Prefix, Bin) when byte_size(Bin) >= byte_size(Prefix) ->
@@ -129,12 +138,43 @@ is_prefix(_Prefix, _Bin) ->
 %%====================================================================
 
 -spec choose(binary(), [module()]) -> {ok, module()} | identity | not_acceptable.
+choose(<<>>, _Codecs) ->
+    identity;
 choose(Accept, Codecs) ->
+    case binary:match(Accept, [<<",">>, <<";">>]) of
+        nomatch -> choose_single(livery_ascii:normalize_token(Accept), Codecs);
+        _ -> choose_q(Accept, Codecs)
+    end.
+
+%% Fast path for a single coding token with no q-value (e.g. `gzip', `*').
+-spec choose_single(binary(), [module()]) -> {ok, module()} | identity.
+choose_single(<<>>, _Codecs) ->
+    identity;
+choose_single(<<"identity">>, _Codecs) ->
+    identity;
+choose_single(<<"*">>, [Codec | _]) ->
+    {ok, Codec};
+choose_single(<<"*">>, []) ->
+    identity;
+choose_single(Token, Codecs) ->
+    find_codec(Token, Codecs).
+
+-spec find_codec(binary(), [module()]) -> {ok, module()} | identity.
+find_codec(_Token, []) ->
+    identity;
+find_codec(Token, [Codec | Rest]) ->
+    case livery_ascii:normalize_token(Codec:name()) =:= Token of
+        true -> {ok, Codec};
+        false -> find_codec(Token, Rest)
+    end.
+
+-spec choose_q(binary(), [module()]) -> {ok, module()} | identity | not_acceptable.
+choose_q(Accept, Codecs) ->
     Accepted = parse_accept_encoding(Accept),
     Ranked = [
         {Q, -I, Codec}
      || {I, Codec} <- lists:enumerate(Codecs),
-        Q <- [q(normalize(Codec:name()), Accepted, 0.0)],
+        Q <- [q(livery_ascii:normalize_token(Codec:name()), Accepted, 0.0)],
         Q > 0
     ],
     case {lists:reverse(lists:sort(Ranked)), identity_q(Accepted)} of
@@ -169,12 +209,12 @@ parse_accept_encoding(Bin) ->
 
 -spec parse_entry(binary(), #{binary() => float()}) -> #{binary() => float()}.
 parse_entry(Part, Acc) ->
-    case iolist_to_binary(string:trim(Part)) of
+    case livery_ascii:trim(Part) of
         <<>> ->
             Acc;
         Trimmed ->
             case split_q(Trimmed) of
-                {Coding, Q} -> maps:put(normalize(Coding), Q, Acc);
+                {Coding, Q} -> maps:put(livery_ascii:normalize_token(Coding), Q, Acc);
                 error -> Acc
             end
     end.
@@ -192,7 +232,7 @@ with_q(_Coding, error) -> error.
 find_q([]) ->
     {ok, 1.0};
 find_q([Token | Rest]) ->
-    case string:lowercase(iolist_to_binary(string:trim(Token))) of
+    case livery_ascii:normalize_token(Token) of
         <<"q=", Value/binary>> -> qvalue(Value);
         _Other -> find_q(Rest)
     end.
@@ -231,7 +271,7 @@ apply_codec(Codec, Resp) ->
 
 -spec apply_full(module(), iodata(), livery_resp:resp()) -> livery_resp:resp().
 apply_full(Codec, Body, Resp) ->
-    Comp = iolist_to_binary(Codec:compress(Body)),
+    Comp = to_binary(Codec:compress(Body)),
     R1 = livery_resp:with_body({full, Comp}, weaken_etag(Resp)),
     R2 = livery_resp:with_header(<<"content-encoding">>, Codec:name(), R1),
     case livery_resp:trailers(Resp) of
@@ -242,6 +282,10 @@ apply_full(Codec, Body, Resp) ->
         _Trailers ->
             livery_resp:delete_header(<<"content-length">>, R2)
     end.
+
+-spec to_binary(iodata()) -> binary().
+to_binary(B) when is_binary(B) -> B;
+to_binary(Io) -> iolist_to_binary(Io).
 
 -spec apply_chunked(
     module(), fun((term()) -> ok | {error, term()}), livery_resp:resp()
@@ -290,52 +334,37 @@ emit_compressed(Out, Emit) ->
 %% Vary
 %%====================================================================
 
--spec append_vary(binary(), livery_resp:resp()) -> livery_resp:resp().
-append_vary(Token, Resp) ->
-    case vary_present(Token, Resp) of
+-spec append_vary(binary(), binary(), livery_resp:resp()) -> livery_resp:resp().
+append_vary(Token, LToken, Resp) ->
+    case vary_present(LToken, livery_resp:headers(Resp)) of
         true -> Resp;
         false -> livery_resp:append_header(<<"vary">>, Token, Resp)
     end.
 
--spec vary_present(binary(), livery_resp:resp()) -> boolean().
-vary_present(Token, Resp) ->
-    LToken = normalize(Token),
-    Existing = [V || {<<"vary">>, V} <- livery_resp:headers(Resp)],
-    lists:any(
-        fun(Value) -> lists:member(LToken, split_tokens(Value)) end, Existing
-    ).
+-spec vary_present(binary(), [{binary(), binary()}]) -> boolean().
+vary_present(_LToken, []) ->
+    false;
+vary_present(LToken, [{<<"vary">>, Value} | Rest]) ->
+    lists:member(LToken, split_tokens(Value)) orelse vary_present(LToken, Rest);
+vary_present(LToken, [_ | Rest]) ->
+    vary_present(LToken, Rest).
 
 -spec split_tokens(binary()) -> [binary()].
 split_tokens(Value) ->
-    [normalize(P) || P <- binary:split(Value, <<",">>, [global])].
+    [livery_ascii:normalize_token(P) || P <- binary:split(Value, <<",">>, [global])].
 
 %%====================================================================
-%% Config and helpers
+%% Config helpers
 %%====================================================================
 
--spec config(map() | undefined) -> map().
-config(undefined) ->
-    config(#{});
-config(State) when is_map(State) ->
-    #{
-        codecs => maps:get(codecs, State, livery_codec:registered()),
-        min_size => maps:get(min_size, State, 1024),
-        types => maps:get(types, State, default_types())
-    }.
+-spec codecs(map() | undefined) -> [module()].
+codecs(#{codecs := Codecs}) -> Codecs;
+codecs(_) -> livery_codec:registered().
 
--spec default_types() -> [binary()].
-default_types() ->
-    [
-        <<"text/">>,
-        <<"application/json">>,
-        <<"application/javascript">>,
-        <<"application/xml">>,
-        <<"application/xhtml+xml">>,
-        <<"image/svg+xml">>,
-        <<"application/wasm">>,
-        <<"application/x-ndjson">>
-    ].
+-spec min_size(map() | undefined) -> non_neg_integer().
+min_size(#{min_size := Min}) -> Min;
+min_size(_) -> ?DEFAULT_MIN_SIZE.
 
--spec normalize(binary()) -> binary().
-normalize(Bin) ->
-    iolist_to_binary(string:trim(string:lowercase(Bin))).
+-spec types(map() | undefined) -> [binary()].
+types(#{types := Types}) -> Types;
+types(_) -> ?DEFAULT_TYPES.

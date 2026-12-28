@@ -625,8 +625,8 @@ has_control(<<_, Rest/binary>>) -> has_control(Rest).
 
 -spec trim(binary()) -> binary().
 trim(Bin) ->
-    iolist_to_binary(string:trim(Bin)).
+    livery_ascii:trim(Bin).
 
 -spec downcase(binary()) -> binary().
 downcase(Bin) ->
-    iolist_to_binary(string:lowercase(Bin)).
+    livery_ascii:lowercase(Bin).

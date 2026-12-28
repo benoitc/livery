@@ -24,22 +24,18 @@ handler can override any of them per response.
 
 -export([call/3]).
 
+-define(DEFAULT_HSTS_HEADER, <<"max-age=31536000; includeSubDomains">>).
+
 -doc "Add the configured security headers to the downstream response.".
 -spec call(livery_req:req(), livery_middleware:next(), map() | undefined) ->
     livery_resp:resp().
 call(Req, Next, State) ->
-    Cfg = config(State),
-    Resp = Next(Req),
-    Steps = [
-        {<<"x-content-type-options">>, content_type_value(Cfg)},
-        {<<"x-frame-options">>, maps:get(frame_options, Cfg)},
-        {<<"referrer-policy">>, maps:get(referrer_policy, Cfg)},
-        {<<"content-security-policy">>, maps:get(csp, Cfg)},
-        {<<"strict-transport-security">>, hsts_value(Req, Cfg)}
-    ],
-    lists:foldl(
-        fun({Name, Value}, Acc) -> maybe_set(Name, Value, Acc) end, Resp, Steps
-    ).
+    Resp0 = Next(Req),
+    Resp1 = maybe_set(<<"x-content-type-options">>, content_type_value(State), Resp0),
+    Resp2 = maybe_set(<<"x-frame-options">>, opt(frame_options, State, <<"DENY">>), Resp1),
+    Resp3 = maybe_set(<<"referrer-policy">>, opt(referrer_policy, State, <<"no-referrer">>), Resp2),
+    Resp4 = maybe_set(<<"content-security-policy">>, opt(csp, State, false), Resp3),
+    maybe_set(<<"strict-transport-security">>, hsts_value(Req, State), Resp4).
 
 %%====================================================================
 %% Header application
@@ -55,22 +51,29 @@ maybe_set(Name, Value, Resp) when is_binary(Value) ->
         false -> livery_resp:with_header(Name, Value, Resp)
     end.
 
--spec content_type_value(map()) -> false | binary().
-content_type_value(Cfg) ->
-    case maps:get(content_type_options, Cfg) of
-        true -> <<"nosniff">>;
-        false -> false
-    end.
+-spec content_type_value(map() | undefined) -> false | binary().
+content_type_value(#{content_type_options := false}) -> false;
+content_type_value(_) -> <<"nosniff">>.
 
--spec hsts_value(livery_req:req(), map()) -> false | binary().
-hsts_value(Req, Cfg) ->
-    case maps:get(hsts, Cfg) of
+-spec opt(atom(), map() | undefined, term()) -> term().
+opt(Key, State, Default) when is_map(State) ->
+    maps:get(Key, State, Default);
+opt(_Key, _State, Default) ->
+    Default.
+
+-spec hsts_value(livery_req:req(), map() | undefined) -> false | binary().
+hsts_value(_Req, #{hsts := false}) ->
+    false;
+hsts_value(Req, State) ->
+    case secure(Req) of
         false ->
             false;
-        Opts when is_map(Opts) ->
-            case secure(Req) of
-                true -> build_hsts(Opts);
-                false -> false
+        true ->
+            case State of
+                #{hsts := Opts} when is_map(Opts), map_size(Opts) > 0 ->
+                    build_hsts(Opts);
+                _ ->
+                    ?DEFAULT_HSTS_HEADER
             end
     end.
 
@@ -92,23 +95,3 @@ build_hsts(Opts) ->
         true -> <<WithSub/binary, "; preload">>;
         false -> WithSub
     end.
-
-%%====================================================================
-%% Config
-%%====================================================================
-
--spec config(map() | undefined) -> map().
-config(undefined) ->
-    config(#{});
-config(State) when is_map(State) ->
-    #{
-        content_type_options => maps:get(content_type_options, State, true),
-        frame_options => maps:get(frame_options, State, <<"DENY">>),
-        referrer_policy => maps:get(referrer_policy, State, <<"no-referrer">>),
-        hsts => maps:get(hsts, State, default_hsts()),
-        csp => maps:get(csp, State, false)
-    }.
-
--spec default_hsts() -> map().
-default_hsts() ->
-    #{max_age => 31536000, include_subdomains => true, preload => false}.

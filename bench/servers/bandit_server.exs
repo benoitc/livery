@@ -4,6 +4,8 @@
 #   GET  /            -> 200 application/json {"ok":true}
 #   GET  /bytes/<n>   -> 200 text/plain, n bytes
 #   POST /echo        -> 200 application/json, the request body echoed
+#   POST /form        -> 200 application/json, decoded form pair count
+#   GET  /gzip        -> 200 application/json, ~4 KiB payload (Bandit gzips on Accept-Encoding: gzip)
 #
 # Run:
 #   elixir bench/servers/bandit_server.exs <port>                  # HTTP/1.1
@@ -39,6 +41,16 @@ defmodule BenchPlug do
     conn |> put_resp_content_type("application/json") |> send_resp(200, body)
   end
 
+  def call(%Plug.Conn{method: "POST", request_path: "/form"} = conn, _opts) do
+    {:ok, body, conn} = read_body(conn, length: 16_000_000)
+    count = body |> URI.query_decoder() |> Enum.to_list() |> length()
+    conn |> put_resp_content_type("application/json") |> send_resp(200, ~s({"count":#{count}}))
+  end
+
+  def call(%Plug.Conn{method: "GET", request_path: "/gzip"} = conn, _opts) do
+    conn |> put_resp_content_type("application/json") |> send_resp(200, gzip_payload())
+  end
+
   def call(%Plug.Conn{method: "GET", request_path: "/bytes/" <> n} = conn, _opts) do
     conn
     |> put_resp_content_type("text/plain")
@@ -55,6 +67,22 @@ defmodule BenchPlug do
       nil ->
         p = String.duplicate("x", size)
         :persistent_term.put({:bench_payload, size}, p)
+        p
+
+      p ->
+        p
+    end
+  end
+
+  # Cached ~4 KiB compressible JSON payload, matching livery/cowboy.
+  defp gzip_payload do
+    case :persistent_term.get({:bench_payload, :gzip_4k}, nil) do
+      nil ->
+        row =
+          ~s({"id":1001,"name":"livery-bench","tags":["http1","http2","http3"],"active":true,"score":98.5,"note":"compressible-json-row"},)
+
+        p = "[" <> String.duplicate(row, 30) <> ~s({"id":1031,"name":"last"}])
+        :persistent_term.put({:bench_payload, :gzip_4k}, p)
         p
 
       p ->

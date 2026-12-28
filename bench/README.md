@@ -20,14 +20,22 @@ whereas halting the VM mid-teardown logs spurious connection
 crashes.
 
 Options: `protocol` (`h1` | `h2` | `h3`, default `h1`),
-`connections` (default 50), `duration_ms` (3000), `warmup_ms`
-(500), `port` (0 = ephemeral). `run_all/0,1` runs all three
-protocols and returns `[{Protocol, Metrics}]`.
+`workload` (`tiny` | `bytes1k` | `bytes10k` | `bytes100k` | `echo` |
+`form` | `gzip`, default `tiny`), `connections` (default 50),
+`duration_ms` (3000), `warmup_ms` (500), `port` (0 = ephemeral).
+`run_all/0,1` runs all three protocols and returns `[{Protocol, Metrics}]`.
+
+Examples for the `form` and `gzip` workloads:
+
+```erlang
+livery_bench:run(#{protocol => h1, workload => form}).
+livery_bench:run(#{protocol => h2, workload => gzip}).
+```
 
 `run/0,1` prints a report and returns a metrics map:
 
 ```erlang
-#{protocol => h1, connections => 50, duration_ms => 3000,
+#{protocol => h1, workload => tiny, connections => 50, duration_ms => 3000,
   requests => N, reconnects => R, throughput_rps => F,
   p50_us => _, p90_us => _, p99_us => _, max_us => _}
 ```
@@ -61,6 +69,8 @@ static GET:
 | `tiny` | `GET /` | accept + framing overhead |
 | `bytes1k`/`10k`/`100k` | `GET /bytes/<n>` | response write path at 1/10/100 KiB |
 | `echo` | `POST /echo` | body read + decode + encode (the common API path) |
+| `form` | `POST /form` | 4 KiB `application/x-www-form-urlencoded` body decoded with `livery_ext:read_form/1` |
+| `gzip` | `GET /gzip` | 4 KiB JSON payload compressed through `{livery_compress, #{}}` |
 
 The sized payloads are built once and served from a cache (not rebuilt per
 request), so the `bytes*` rows measure the response/write path rather than
@@ -141,6 +151,73 @@ Current  = livery_bench:run(#{connections => 100, duration_ms => 10000}),
 the baseline p99, or `{regressed, Detail}` otherwise. Percentile
 numbers are host-specific, so generate the baseline where the gate
 runs rather than committing fixed numbers.
+
+## Adversarial and resource-bounds benchmark
+
+`livery_adversarial` and `bench/adversarial.sh` verify that Livery's RFC
+limits, flow control, per-request worker isolation, and load shedding
+hold under pathological traffic while steady well-behaved client traffic
+runs concurrently.
+
+Each run captures a quiet good-client baseline first, then runs each
+scenario alongside steady `GET /` good-client traffic and measures:
+
+- Good-client `requests`, `errors` (must be 0), `rps`, `p50_us`,
+  `p99_us`, and `p99_ratio` against the quiet baseline.
+- Server resource bounds: `peak_memory_mb`, `peak_binary_mb`,
+  `peak_processes`, OS `peak_rss_mb` (sampled via `ps`), post-drain
+  `in_flight` (`livery_drain:in_flight/0`, must return to 0), and
+  `leaked_processes`.
+- A `pass` / `fail` verdict with reasons for every scenario.
+
+### Scenarios
+
+| Scenario | Protocols | What it exercises |
+|---|---|---|
+| `slowloris` | H1 | Stalled partial requests, idle connections, and slow header drips against `request_timeout`, `idle_timeout`, and header size limits |
+| `slow_upload_backpressure` | H1, H2 | Fast multi-MiB uploads into a slow-reading handler (16 KiB per 20 ms), checking that manual receive flow control bounds binary memory and worker mailbox size |
+| `oversized_body_flood` | H1, H2 | 512 KiB POST bodies (declared `Content-Length` and streamed/chunked) against a 64 KiB body cap, checking clean `413` responses and bounded memory |
+| `slow_reader` | H1, H2 | Stalled clients requesting 64 KiB and streamed responses without reading (no TCP `recv` on H1, tiny window and no `WINDOW_UPDATE` on H2), checking bounded outbound memory |
+| `disconnect_churn` | H1, H2 | Rapid TCP closes and HTTP/2 `RST_STREAM` cancels 5 ms into a 200 ms SSE handler using `livery_req:on_disconnect/2`, checking prompt cancellation and zero leaked workers |
+| `malformed_flood` | H1, H2 | Oversized request lines, oversized headers, `Content-Length` + `Transfer-Encoding` conflicts, and invalid chunks on H1; raw HTTP/2 frames for Rapid Reset, `PING` flood, `SETTINGS` flood, and oversized `CONTINUATION` blocks (RFC 9113 section 10.5) on H2, checking clean rejections / `GOAWAY` frames |
+| `noisy_neighbor_crash` | H1, H2 | Mixes steady `GET /` with slow 50-100 ms handlers, crashing handlers (`error(boom)` returning `500`), and short-lived connection churn to verify per-request isolation |
+| `overload_shedding` | H1, H2 | Spikes concurrent requests past a `livery_concurrency` cap, checking clean `503` shedding, bounded processes, and latency recovery once the spike ends |
+
+### Out-of-process run (recommended)
+
+`bench/adversarial.sh` starts `livery_adversarial:serve/3` in one BEAM
+VM, samples its OS RSS with `ps`, drives the scenarios from a second
+BEAM VM via `livery_adversarial:run_external/1`, prints a summary table,
+saves structured JSON stats (default `/tmp/livery_adversarial_<ts>.json`
+so the git working tree stays clean), and exits non-zero if any scenario
+fails.
+
+```bash
+bench/adversarial.sh                                    # H1 + H2, 3s per scenario
+PROTO=h1 DUR=2 bench/adversarial.sh                     # H1 only, 2s per scenario
+PROTO=h2 SCENARIO=malformed_flood bench/adversarial.sh  # Single scenario
+PROTO=h2tls DUR=2 bench/adversarial.sh                  # HTTP/2 over TLS
+OUT=/tmp/adv_baseline.json bench/adversarial.sh         # Save baseline stats
+BASELINE=/tmp/adv_baseline.json bench/adversarial.sh    # Compare against baseline
+```
+
+### In-VM run and stat persistence
+
+```erlang
+rebar3 as bench shell
+1> R = livery_adversarial:run_all(#{duration_ms => 1500}).
+2> livery_adversarial:save("/tmp/adv_baseline.json", R).
+%% ... later ...
+3> R2 = livery_adversarial:run_all(#{duration_ms => 1500}).
+4> Cmp = livery_adversarial:compare("/tmp/adv_baseline.json", R2).
+5> livery_adversarial:report(Cmp).
+```
+
+`save/2` writes JSON when the path ends in `.json` (including OTP
+release, ERTS version, git SHA, timestamp, baselines, and all scenario
+metrics) and an Erlang term file otherwise. `compare/2` accepts maps or
+file paths and flags verdict failures, p99 latency regressions,
+throughput drops, or peak memory growth.
 
 ## Stress vs. benchmark
 

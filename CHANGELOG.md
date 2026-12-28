@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Streaming the response of a request without a body could lose the end
+  of the response with some servers, Garage among them. Such requests no
+  longer send an empty chunked body; they declare a `Content-Length` of 0
+  instead, unless you set `Content-Length` or `Transfer-Encoding`
+  yourself.
+
 ## [0.18.0] - 2026-12-29
 
 A performance and wire-library release: Livery moves to erlang_h1

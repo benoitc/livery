@@ -19,7 +19,11 @@ pool name, HTTP/3 controls like `zero_rtt`/`family`).
 hackney's `request/5` always buffers the response, so any request that
 either streams its body or wants a streamed response goes through the
 connection API (`request` with a `stream` body, `start_response`,
-`stream_body`).
+`stream_body`). On that path a request without a body declares
+`Content-Length: 0`, whatever its method, unless the caller set
+`Content-Length` or `Transfer-Encoding`. RFC 9110 section 8.6 advises
+against the field on a GET, but hackney would otherwise send an empty
+chunked body.
 
 Push streaming (`stream/3`, `stream_next/1`, `stop_stream/1`) runs the
 request in hackney's async mode (`{async, true | once}`) under a small
@@ -205,7 +209,8 @@ buffered(Method, Url, Headers, Body, Opts) ->
             {error, Reason}
     end.
 
-via_conn(Method, Url, Headers, Body, Opts, Stream) ->
+via_conn(Method, Url, Headers0, Body, Opts, Stream) ->
+    Headers = stream_headers(Body, Headers0),
     case hackney:request(Method, Url, Headers, stream, Opts) of
         {ok, Conn} ->
             case send_request_body(Conn, Body) of
@@ -215,6 +220,20 @@ via_conn(Method, Url, Headers, Body, Opts, Stream) ->
         {error, Reason} ->
             {error, Reason}
     end.
+
+%% Without a length hackney sends an empty chunked body, which a server may
+%% answer without reading: its close then resets the connection and cuts the
+%% response short.
+stream_headers(empty, Headers) ->
+    case lists:any(fun is_framing_header/1, Headers) of
+        true -> Headers;
+        false -> [{<<"content-length">>, <<"0">>} | Headers]
+    end;
+stream_headers(_Body, Headers) ->
+    Headers.
+
+is_framing_header({Name, _Value}) ->
+    lists:member(string:lowercase(Name), [<<"content-length">>, <<"transfer-encoding">>]).
 
 send_request_body(Conn, empty) ->
     hackney:finish_send_body(Conn);

@@ -186,8 +186,17 @@ form_key_without_value_test() ->
 
 form_malformed_percent_passes_through_test() ->
     %% Bad escapes are kept verbatim rather than failing the whole body.
-    Req = with_body(<<"a=%ZZ">>),
-    ?assertEqual({ok, [{<<"a">>, <<"%ZZ">>}]}, livery_ext:form(Req)).
+    Req = with_body(<<"a=%ZZ&b=%2&c=%&d=x%ZZy+z%2f%2F&e=++">>),
+    ?assertEqual(
+        {ok, [
+            {<<"a">>, <<"%ZZ">>},
+            {<<"b">>, <<"%2">>},
+            {<<"c">>, <<"%">>},
+            {<<"d">>, <<"x%ZZy z//">>},
+            {<<"e">>, <<"  ">>}
+        ]},
+        livery_ext:form(Req)
+    ).
 
 %%====================================================================
 %% read_form (streaming urlencoded)

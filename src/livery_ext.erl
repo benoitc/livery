@@ -11,6 +11,8 @@ streamed body to the end (bounded in size and time) before decoding it;
 
 -include("livery.hrl").
 
+-compile({inline, [step_percent/5, unhex/2, hex/1, prepend_span/4, finish_part/4]}).
+
 -export([
     json/1,
     json/2,
@@ -139,38 +141,42 @@ read_body({buffered, IoData}, MaxSize, _Timeout) ->
         false -> {ok, Bin}
     end;
 read_body({stream, Reader}, MaxSize, Timeout) ->
-    drain(Reader, Timeout, MaxSize, []).
+    drain(Reader, Timeout, MaxSize, 0, []).
 
 -spec is_urlencoded(livery_req:req()) -> boolean().
 is_urlencoded(Req) ->
     case livery_req:header(<<"content-type">>, Req) of
         undefined -> false;
-        Value -> normalize_ct(Value) =:= <<"application/x-www-form-urlencoded">>
+        Value -> livery_ascii:media_type(Value) =:= <<"application/x-www-form-urlencoded">>
     end.
 
--spec normalize_ct(binary()) -> binary().
-normalize_ct(Value) ->
-    Lower = iolist_to_binary(string:lowercase(Value)),
-    [Main | _] = binary:split(Lower, <<";">>),
-    iolist_to_binary(string:trim(Main)).
-
--spec drain(livery_body:reader(), timeout(), pos_integer(), [iodata()]) ->
-    {ok, binary()} | {error, read_error()}.
-drain(Reader, Timeout, MaxSize, Acc) ->
+-spec drain(
+    livery_body:reader(), timeout(), pos_integer(), non_neg_integer(), [iodata()]
+) -> {ok, binary()} | {error, read_error()}.
+drain(Reader, Timeout, MaxSize, Seen, Acc) ->
     case livery_body:read(Reader, Timeout) of
         {ok, Chunk, Reader1} ->
-            Acc1 = [Chunk | Acc],
-            case iolist_size(Acc1) > MaxSize of
+            Seen1 = Seen + chunk_size(Chunk),
+            case Seen1 > MaxSize of
                 true -> {error, {limit, max_size}};
-                false -> drain(Reader1, Timeout, MaxSize, Acc1)
+                false -> drain(Reader1, Timeout, MaxSize, Seen1, [Chunk | Acc])
             end;
         {done, _Reader1} ->
-            {ok, iolist_to_binary(lists:reverse(Acc))};
+            {ok, assemble(Acc)};
         {error, body_too_large, _Reader1} ->
             {error, {limit, max_size}};
         {error, Reason, _Reader1} ->
             {error, Reason}
     end.
+
+-spec chunk_size(iodata()) -> non_neg_integer().
+chunk_size(Bin) when is_binary(Bin) -> byte_size(Bin);
+chunk_size(Io) -> iolist_size(Io).
+
+-spec assemble([iodata()]) -> binary().
+assemble([]) -> <<>>;
+assemble([Bin]) when is_binary(Bin) -> Bin;
+assemble(Acc) -> iolist_to_binary(lists:reverse(Acc)).
 
 %%====================================================================
 %% Path, query, header, auth
@@ -227,7 +233,7 @@ auth_token(Req) ->
         Value ->
             case binary:split(Value, <<" ">>) of
                 [Scheme, Token0] ->
-                    case {string:lowercase(Scheme), string:trim(Token0)} of
+                    case {livery_ascii:lowercase(Scheme), livery_ascii:trim(Token0)} of
                         {_, <<>>} -> undefined;
                         {<<"bearer">>, Token} -> {bearer, Token};
                         {<<"dpop">>, Token} -> {dpop, Token};
@@ -254,19 +260,16 @@ cookie(Name, Req) ->
 
 -spec find_cookie(binary(), binary()) -> binary() | undefined.
 find_cookie(Name, Header) ->
-    Pairs = binary:split(Header, <<";">>, [global]),
-    lists:foldl(
-        fun
-            (_Pair, Found) when Found =/= undefined -> Found;
-            (Pair, undefined) ->
-                case binary:split(string:trim(Pair), <<"=">>) of
-                    [Name, Value] -> Value;
-                    _ -> undefined
-                end
-        end,
-        undefined,
-        Pairs
-    ).
+    find_cookie_pair(Name, binary:split(Header, <<";">>, [global])).
+
+-spec find_cookie_pair(binary(), [binary()]) -> binary() | undefined.
+find_cookie_pair(_Name, []) ->
+    undefined;
+find_cookie_pair(Name, [Pair | Rest]) ->
+    case binary:split(livery_ascii:trim(Pair), <<"=">>) of
+        [Name, Value] -> Value;
+        _ -> find_cookie_pair(Name, Rest)
+    end.
 
 -doc """
 Return the authenticated principal stored on the request.
@@ -305,41 +308,108 @@ session(Req, Default) ->
 %%====================================================================
 
 -spec decode_form(binary()) -> [{binary(), binary()}].
-decode_form(<<>>) -> [];
-decode_form(Bin) -> [decode_pair(P) || P <- binary:split(Bin, <<"&">>, [global]), P =/= <<>>].
-
--spec decode_pair(binary()) -> {binary(), binary()}.
-decode_pair(P) ->
-    case binary:split(P, <<"=">>) of
-        [K, V] -> {url_decode(K), url_decode(V)};
-        [K] -> {url_decode(K), <<>>}
+decode_form(<<>>) ->
+    [];
+decode_form(Bin) ->
+    case has_escape(Bin) of
+        false ->
+            [split_pair_raw(P) || P <- binary:split(Bin, <<"&">>, [global]), P =/= <<>>];
+        true ->
+            scan(Bin, Bin, 0, 0, key, [], [])
     end.
 
--spec url_decode(binary()) -> binary().
-url_decode(B) -> url_decode(B, <<>>).
+%% Single-byte binary:match/2 runs C memchr; when neither `%' nor `+'
+%% appears in the body, every key and value is a zero-copy sub-binary.
+-spec has_escape(binary()) -> boolean().
+has_escape(Bin) ->
+    binary:match(Bin, <<"%">>) =/= nomatch orelse binary:match(Bin, <<"+">>) =/= nomatch.
 
--spec url_decode(binary(), binary()) -> binary().
-url_decode(<<>>, Acc) ->
-    Acc;
-url_decode(<<$+, R/binary>>, Acc) ->
-    url_decode(R, <<Acc/binary, $\s>>);
-url_decode(<<$%, H1, H2, R/binary>>, Acc) ->
-    case unhex(H1, H2) of
-        {ok, C} -> url_decode(R, <<Acc/binary, C>>);
-        error -> url_decode(R, <<Acc/binary, $%, H1, H2>>)
+-spec split_pair_raw(binary()) -> {binary(), binary()}.
+split_pair_raw(P) ->
+    case binary:split(P, <<"=">>) of
+        [K, V] -> {K, V};
+        [K] -> {K, <<>>}
+    end.
+
+-spec scan(
+    binary(),
+    binary(),
+    non_neg_integer(),
+    non_neg_integer(),
+    key | {val, binary()},
+    [binary()],
+    [{binary(), binary()}]
+) -> [{binary(), binary()}].
+scan(<<>>, Bin, Start, Pos, key, Acc, Pairs) ->
+    case finish_part(Bin, Start, Pos, Acc) of
+        <<>> -> lists:reverse(Pairs);
+        K -> lists:reverse([{K, <<>>} | Pairs])
     end;
-url_decode(<<C, R/binary>>, Acc) ->
-    url_decode(R, <<Acc/binary, C>>).
+scan(<<>>, Bin, Start, Pos, {val, K}, Acc, Pairs) ->
+    lists:reverse([{K, finish_part(Bin, Start, Pos, Acc)} | Pairs]);
+scan(<<$&, Rest/binary>>, Bin, Start, Pos, key, Acc, Pairs) ->
+    NextPairs =
+        case finish_part(Bin, Start, Pos, Acc) of
+            <<>> -> Pairs;
+            K -> [{K, <<>>} | Pairs]
+        end,
+    scan(Rest, Bin, Pos + 1, Pos + 1, key, [], NextPairs);
+scan(<<$&, Rest/binary>>, Bin, Start, Pos, {val, K}, Acc, Pairs) ->
+    V = finish_part(Bin, Start, Pos, Acc),
+    scan(Rest, Bin, Pos + 1, Pos + 1, key, [], [{K, V} | Pairs]);
+scan(<<$=, Rest/binary>>, Bin, Start, Pos, key, Acc, Pairs) ->
+    K = finish_part(Bin, Start, Pos, Acc),
+    scan(Rest, Bin, Pos + 1, Pos + 1, {val, K}, [], Pairs);
+scan(<<$+, Rest/binary>>, Bin, Start, Pos, Mode, Acc, Pairs) ->
+    Acc1 = [<<" ">> | prepend_span(Bin, Start, Pos, Acc)],
+    scan(Rest, Bin, Pos + 1, Pos + 1, Mode, Acc1, Pairs);
+scan(<<$%, Rest/binary>>, Bin, Start, Pos, Mode, Acc, Pairs) ->
+    {NextRest, NextStart, NextPos, NextAcc} = step_percent(Rest, Bin, Start, Pos, Acc),
+    scan(NextRest, Bin, NextStart, NextPos, Mode, NextAcc, Pairs);
+scan(<<_, Rest/binary>>, Bin, Start, Pos, Mode, Acc, Pairs) ->
+    scan(Rest, Bin, Start, Pos + 1, Mode, Acc, Pairs).
+
+-spec step_percent(
+    binary(), binary(), non_neg_integer(), non_neg_integer(), [binary()]
+) -> {binary(), non_neg_integer(), non_neg_integer(), [binary()]}.
+step_percent(<<H1, H2, Rest2/binary>> = Rest, Bin, Start, Pos, Acc) ->
+    case unhex(H1, H2) of
+        {ok, C} ->
+            {Rest2, Pos + 3, Pos + 3, [<<C>> | prepend_span(Bin, Start, Pos, Acc)]};
+        error ->
+            {Rest, Start, Pos + 1, Acc}
+    end;
+step_percent(Rest, _Bin, Start, Pos, Acc) ->
+    {Rest, Start, Pos + 1, Acc}.
+
+-spec prepend_span(binary(), non_neg_integer(), non_neg_integer(), [binary()]) -> [binary()].
+prepend_span(_Bin, Start, Pos, Acc) when Pos =< Start ->
+    Acc;
+prepend_span(Bin, Start, Pos, Acc) ->
+    [binary:part(Bin, Start, Pos - Start) | Acc].
+
+-spec finish_part(binary(), non_neg_integer(), non_neg_integer(), [binary()]) -> binary().
+finish_part(_Bin, Start, Pos, []) when Pos =:= Start ->
+    <<>>;
+finish_part(Bin, Start, Pos, []) ->
+    binary:part(Bin, Start, Pos - Start);
+finish_part(Bin, Start, Pos, Acc) ->
+    iolist_to_binary(lists:reverse(prepend_span(Bin, Start, Pos, Acc))).
 
 -spec unhex(byte(), byte()) -> {ok, byte()} | error.
 unhex(H1, H2) ->
-    case {hex(H1), hex(H2)} of
-        {{ok, X}, {ok, Y}} -> {ok, X * 16 + Y};
-        _ -> error
+    case hex(H1) of
+        error ->
+            error;
+        X ->
+            case hex(H2) of
+                error -> error;
+                Y -> {ok, (X bsl 4) bor Y}
+            end
     end.
 
--spec hex(byte()) -> {ok, 0..15} | error.
-hex(C) when C >= $0, C =< $9 -> {ok, C - $0};
-hex(C) when C >= $a, C =< $f -> {ok, C - $a + 10};
-hex(C) when C >= $A, C =< $F -> {ok, C - $A + 10};
+-spec hex(byte()) -> 0..15 | error.
+hex(C) when C >= $0, C =< $9 -> C - $0;
+hex(C) when C >= $a, C =< $f -> C - $a + 10;
+hex(C) when C >= $A, C =< $F -> C - $A + 10;
 hex(_) -> error.

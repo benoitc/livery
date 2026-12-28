@@ -70,22 +70,21 @@ registration.
 """.
 -spec registered() -> [codec()].
 registered() ->
-    ?BUILTINS ++ persistent_term:get(?EXTRAS_KEY, []).
+    case persistent_term:get(?EXTRAS_KEY, []) of
+        [] -> ?BUILTINS;
+        Extras -> ?BUILTINS ++ Extras
+    end.
 
 -doc "Find a registered codec by `Content-Encoding` token (case-insensitive).".
 -spec lookup(binary()) -> {ok, codec()} | error.
 lookup(Name) when is_binary(Name) ->
-    find(normalize(Name), registered()).
+    find(livery_ascii:lowercase(Name), registered()).
 
 -spec find(binary(), [codec()]) -> {ok, codec()} | error.
 find(_Lower, []) ->
     error;
 find(Lower, [Module | Rest]) ->
-    case normalize(Module:name()) =:= Lower of
+    case livery_ascii:lowercase(Module:name()) =:= Lower of
         true -> {ok, Module};
         false -> find(Lower, Rest)
     end.
-
--spec normalize(binary()) -> binary().
-normalize(Bin) ->
-    iolist_to_binary(string:lowercase(Bin)).

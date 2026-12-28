@@ -253,7 +253,10 @@ has_bad_byte(<<_, Rest/binary>>) -> has_bad_byte(Rest).
 
 -spec percent_decode(binary()) -> {ok, binary()} | error.
 percent_decode(Bin) ->
-    percent_decode(Bin, <<>>).
+    case binary:match(Bin, <<"%">>) of
+        nomatch -> {ok, Bin};
+        _ -> percent_decode(Bin, <<>>)
+    end.
 
 -spec percent_decode(binary(), binary()) -> {ok, binary()} | error.
 percent_decode(<<>>, Acc) ->
@@ -283,14 +286,38 @@ hex(_C) -> error.
 http_date(Posix) ->
     {{Y, Mo, D} = Date, {H, Mi, S}} = calendar:system_time_to_universal_time(Posix, second),
     Day = element(
-        calendar:day_of_the_week(Date), {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
+        calendar:day_of_the_week(Date),
+        {<<"Mon">>, <<"Tue">>, <<"Wed">>, <<"Thu">>, <<"Fri">>, <<"Sat">>, <<"Sun">>}
     ),
     Month = element(
-        Mo, {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
+        Mo,
+        {
+            <<"Jan">>,
+            <<"Feb">>,
+            <<"Mar">>,
+            <<"Apr">>,
+            <<"May">>,
+            <<"Jun">>,
+            <<"Jul">>,
+            <<"Aug">>,
+            <<"Sep">>,
+            <<"Oct">>,
+            <<"Nov">>,
+            <<"Dec">>
+        }
     ),
-    iolist_to_binary(
-        io_lib:format("~s, ~2..0B ~s ~4..0B ~2..0B:~2..0B:~2..0B GMT", [Day, D, Month, Y, H, Mi, S])
-    ).
+    <<Day/binary, ", ", (pad2(D))/binary, " ", Month/binary, " ", (pad4(Y))/binary, " ",
+        (pad2(H))/binary, ":", (pad2(Mi))/binary, ":", (pad2(S))/binary, " GMT">>.
+
+-spec pad2(non_neg_integer()) -> binary().
+pad2(N) when N < 10 -> <<$0, ($0 + N)>>;
+pad2(N) -> <<($0 + (N div 10)), ($0 + (N rem 10))>>.
+
+-spec pad4(non_neg_integer()) -> binary().
+pad4(N) when N < 10000 ->
+    <<(pad2(N div 100))/binary, (pad2(N rem 100))/binary>>;
+pad4(N) ->
+    integer_to_binary(N).
 
 -spec etag(non_neg_integer(), integer()) -> binary().
 etag(Size, Mtime) ->

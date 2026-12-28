@@ -168,7 +168,7 @@ set_expose(Cfg, Resp) ->
 -spec add_actual_vary(map(), livery_resp:resp()) -> livery_resp:resp().
 add_actual_vary(Cfg, Resp) ->
     case origin_dependent(Cfg) of
-        true -> append_vary(<<"Origin">>, Resp);
+        true -> append_vary(<<"Origin">>, <<"origin">>, Resp);
         false -> Resp
     end.
 
@@ -176,62 +176,73 @@ add_actual_vary(Cfg, Resp) ->
 preflight_vary(Cfg, Resp) ->
     R1 = add_actual_vary(Cfg, Resp),
     case maps:get(headers, Cfg) of
-        mirror -> append_vary(<<"Access-Control-Request-Headers">>, R1);
-        _ -> R1
+        mirror ->
+            append_vary(
+                <<"Access-Control-Request-Headers">>,
+                <<"access-control-request-headers">>,
+                R1
+            );
+        _ ->
+            R1
     end.
 
--spec append_vary(binary(), livery_resp:resp()) -> livery_resp:resp().
-append_vary(Token, Resp) ->
-    case vary_present(Token, Resp) of
+-spec append_vary(binary(), binary(), livery_resp:resp()) -> livery_resp:resp().
+append_vary(Token, LToken, Resp) ->
+    case vary_present(LToken, livery_resp:headers(Resp)) of
         true -> Resp;
         false -> livery_resp:append_header(<<"vary">>, Token, Resp)
     end.
 
--spec vary_present(binary(), livery_resp:resp()) -> boolean().
-vary_present(Token, Resp) ->
-    LToken = normalize_token(Token),
-    Existing = [V || {<<"vary">>, V} <- livery_resp:headers(Resp)],
-    lists:any(
-        fun(Value) -> lists:member(LToken, split_tokens(Value)) end, Existing
-    ).
+-spec vary_present(binary(), [{binary(), binary()}]) -> boolean().
+vary_present(_LToken, []) ->
+    false;
+vary_present(LToken, [{<<"vary">>, Value} | Rest]) ->
+    lists:member(LToken, split_tokens(Value)) orelse vary_present(LToken, Rest);
+vary_present(LToken, [_ | Rest]) ->
+    vary_present(LToken, Rest).
 
 -spec split_tokens(binary()) -> [binary()].
 split_tokens(Value) ->
-    [normalize_token(P) || P <- binary:split(Value, <<",">>, [global])].
-
--spec normalize_token(binary()) -> binary().
-normalize_token(Token) ->
-    iolist_to_binary(string:trim(string:lowercase(Token))).
+    [livery_ascii:normalize_token(P) || P <- binary:split(Value, <<",">>, [global])].
 
 %%====================================================================
 %% Config and predicates
 %%====================================================================
 
+-define(DEFAULT_METHODS, [
+    <<"GET">>,
+    <<"HEAD">>,
+    <<"PUT">>,
+    <<"PATCH">>,
+    <<"POST">>,
+    <<"DELETE">>,
+    <<"QUERY">>,
+    <<"OPTIONS">>
+]).
+
+-define(DEFAULT_CFG, #{
+    origins => '*',
+    methods => ?DEFAULT_METHODS,
+    headers => mirror,
+    expose => [],
+    credentials => false,
+    max_age => undefined
+}).
+
 -spec config(map() | undefined) -> map().
 config(undefined) ->
-    config(#{});
+    ?DEFAULT_CFG;
+config(State) when is_map(State), map_size(State) =:= 0 ->
+    ?DEFAULT_CFG;
 config(State) when is_map(State) ->
     #{
         origins => maps:get(origins, State, '*'),
-        methods => maps:get(methods, State, default_methods()),
+        methods => maps:get(methods, State, ?DEFAULT_METHODS),
         headers => maps:get(headers, State, mirror),
         expose => maps:get(expose, State, []),
         credentials => maps:get(credentials, State, false),
         max_age => maps:get(max_age, State, undefined)
     }.
-
--spec default_methods() -> [binary()].
-default_methods() ->
-    [
-        <<"GET">>,
-        <<"HEAD">>,
-        <<"PUT">>,
-        <<"PATCH">>,
-        <<"POST">>,
-        <<"DELETE">>,
-        <<"QUERY">>,
-        <<"OPTIONS">>
-    ].
 
 -spec origin_dependent(map()) -> boolean().
 origin_dependent(#{origins := '*', credentials := false}) ->

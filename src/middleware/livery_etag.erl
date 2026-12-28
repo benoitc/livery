@@ -49,9 +49,13 @@ call(Req, Next, State) ->
 %% Eligibility
 %%====================================================================
 
+-define(DEFAULT_CFG, #{auto => true, weak => false, statuses => [200]}).
+
 -spec config(map() | undefined) -> map().
 config(undefined) ->
-    config(#{});
+    ?DEFAULT_CFG;
+config(State) when is_map(State), map_size(State) =:= 0 ->
+    ?DEFAULT_CFG;
 config(State) when is_map(State) ->
     #{
         auto => maps:get(auto, State, true),
@@ -133,19 +137,18 @@ Honors `*` and uses RFC 9110 weak comparison. Exposed so other handlers
 """.
 -spec if_none_match(livery_req:req(), binary()) -> boolean().
 if_none_match(Req, ETag) ->
-    Tags = if_none_match_tags(Req),
-    lists:member(<<"*">>, Tags) orelse
-        lists:any(fun(Tag) -> weak_equal(Tag, ETag) end, Tags).
-
-%% Collect every If-None-Match instance and comma-split each.
--spec if_none_match_tags(livery_req:req()) -> [binary()].
-if_none_match_tags(Req) ->
-    Values = livery_req:headers_all(<<"if-none-match">>, Req),
-    lists:flatmap(fun split_tags/1, Values).
+    case livery_req:headers_all(<<"if-none-match">>, Req) of
+        [] ->
+            false;
+        Values ->
+            Tags = lists:flatmap(fun split_tags/1, Values),
+            lists:member(<<"*">>, Tags) orelse
+                lists:any(fun(Tag) -> weak_equal(Tag, ETag) end, Tags)
+    end.
 
 -spec split_tags(binary()) -> [binary()].
 split_tags(Value) ->
-    Parts = [trim(P) || P <- binary:split(Value, <<",">>, [global])],
+    Parts = [livery_ascii:trim(P) || P <- binary:split(Value, <<",">>, [global])],
     [P || P <- Parts, P =/= <<>>].
 
 %% Weak comparison (RFC 9110): ignore a leading `W/` on either side.
@@ -165,7 +168,3 @@ to_304(Resp) ->
         not lists:member(Name, ?STRIPPED)
     ],
     livery_resp:new(304, Kept, empty).
-
--spec trim(binary()) -> binary().
-trim(Bin) ->
-    iolist_to_binary(string:trim(Bin)).

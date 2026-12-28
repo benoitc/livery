@@ -392,9 +392,10 @@ copy_keys([K | Rest], Src, Dst) ->
         ) -> ok
     ).
 make_handler_fun(Stack, Handler, MaxBody, Config, Transport, Alpn) ->
+    Compiled = livery_middleware:compile(Stack, Handler),
     Ctx = #{
-        stack => Stack,
-        handler => Handler,
+        stack => [],
+        handler => Compiled,
         max_body => MaxBody,
         config => Config,
         transport => Transport,
@@ -484,45 +485,62 @@ hand_off(Conn, StreamId, #livery_req{notifier_pid = Translator} = Req) ->
     tcp | ssl
 ) -> livery_req:req().
 build_req({Conn, _StreamId, _Alpn} = Stream, Method, Path, Headers, Transport) ->
-    Authority = proplists:get_value(<<":authority">>, Headers, <<>>),
-    Scheme = proplists:get_value(<<":scheme">>, Headers, <<"http">>),
-    livery_req:new(#{
-        protocol => h2,
-        method => Method,
-        scheme => Scheme,
-        authority => Authority,
-        path => Path,
-        headers => app_headers(Authority, Headers),
-        adapter => ?MODULE,
-        stream => Stream,
-        engine_pid => Conn,
-        peer => h2_peer(Conn),
-        tls => tls_info(Conn, Transport)
-    }).
+    {Authority, Scheme, AppHeaders} = split_h2_headers(Headers),
+    %% RFC 9113 section 8.2 enforces lowercase header names on the wire.
+    #livery_req{
+        protocol = h2,
+        method = Method,
+        scheme = Scheme,
+        authority = Authority,
+        path = Path,
+        headers = AppHeaders,
+        adapter = ?MODULE,
+        stream = Stream,
+        engine_pid = Conn,
+        peer = h2_peer(Conn),
+        tls = tls_info(Conn, Transport)
+    }.
 
 %% `undefined' marks an h2c listener.
 -spec tls_info(h2:connection(), tcp | ssl) -> undefined | livery_tls:info().
 tls_info(Conn, ssl) -> livery_tls:peer(fun() -> h2:peercert(Conn) end);
 tls_info(_Conn, _) -> undefined.
 
-%% h2 (>= 0.10.2) keeps `:authority' and `:scheme' in the handler header
-%% list. Drop them from the application-visible headers (they are exposed
-%% via livery_req:authority/1 and scheme/1), and synthesize a `host'
-%% header from the authority when the client sent none, so host-based
-%% routing works even when a compliant HTTP/2 client omits `host'.
--spec app_headers(binary(), h2:headers()) -> h2:headers().
-app_headers(Authority, Headers) ->
-    Stripped = [H || {Name, _} = H <- Headers, not is_pseudo_header(Name)],
-    case {Authority, proplists:is_defined(<<"host">>, Stripped)} of
-        {<<>>, _} -> Stripped;
-        {_, true} -> Stripped;
-        {_, false} -> [{<<"host">>, Authority} | Stripped]
-    end.
+%% Single pass over the headers delivered by `h2` (>= 0.10.2): extract
+%% `:authority' and `:scheme', strip them from the application-visible
+%% list, and synthesize `host' from `:authority' when the client sent none.
+-spec split_h2_headers(h2:headers()) -> {binary(), binary(), h2:headers()}.
+split_h2_headers(Headers) ->
+    split_h2_headers(Headers, <<>>, undefined, false, []).
 
--spec is_pseudo_header(binary()) -> boolean().
-is_pseudo_header(<<":authority">>) -> true;
-is_pseudo_header(<<":scheme">>) -> true;
-is_pseudo_header(_) -> false.
+-spec split_h2_headers(h2:headers(), binary(), binary() | undefined, boolean(), h2:headers()) ->
+    {binary(), binary(), h2:headers()}.
+split_h2_headers([], Authority, Scheme0, HasHost, Acc) ->
+    Scheme =
+        case Scheme0 of
+            undefined -> <<"http">>;
+            _ -> Scheme0
+        end,
+    Stripped = lists:reverse(Acc),
+    AppHeaders =
+        case {Authority, HasHost} of
+            {<<>>, _} -> Stripped;
+            {_, true} -> Stripped;
+            {_, false} -> [{<<"host">>, Authority} | Stripped]
+        end,
+    {Authority, Scheme, AppHeaders};
+split_h2_headers([{<<":authority">>, V} | Rest], <<>>, Scheme, HasHost, Acc) ->
+    split_h2_headers(Rest, V, Scheme, HasHost, Acc);
+split_h2_headers([{<<":authority">>, _} | Rest], Authority, Scheme, HasHost, Acc) ->
+    split_h2_headers(Rest, Authority, Scheme, HasHost, Acc);
+split_h2_headers([{<<":scheme">>, V} | Rest], Authority, undefined, HasHost, Acc) ->
+    split_h2_headers(Rest, Authority, V, HasHost, Acc);
+split_h2_headers([{<<":scheme">>, _} | Rest], Authority, Scheme, HasHost, Acc) ->
+    split_h2_headers(Rest, Authority, Scheme, HasHost, Acc);
+split_h2_headers([{<<"host">>, _} = H | Rest], Authority, Scheme, _HasHost, Acc) ->
+    split_h2_headers(Rest, Authority, Scheme, true, [H | Acc]);
+split_h2_headers([H | Rest], Authority, Scheme, HasHost, Acc) ->
+    split_h2_headers(Rest, Authority, Scheme, HasHost, [H | Acc]).
 
 %% Rebuild the pseudo-header proplist the ws/webtransport handshake
 %% validators read. The adapter delivers method/path/scheme/authority

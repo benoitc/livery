@@ -138,7 +138,7 @@ router_handler(Router, Opts) ->
         Path = livery_req:path(Req),
         case livery_router:match(Method, Path, Router) of
             {ok, Handler, Bindings, Meta} ->
-                Req1 = livery_req:set_bindings(Bindings, Req),
+                Req1 = maybe_set_bindings(Bindings, Req),
                 %% A route may carry its own middleware stack under
                 %% `Meta`'s `middleware' key; it runs inside any
                 %% service-level stack, just for this route.
@@ -150,7 +150,17 @@ router_handler(Router, Opts) ->
         end
     end.
 
+-spec maybe_set_bindings(#{binary() => binary()}, livery_req:req()) -> livery_req:req().
+maybe_set_bindings(Bindings, #livery_req{bindings = Existing} = Req) when
+    map_size(Bindings) =:= 0, map_size(Existing) =:= 0
+->
+    Req;
+maybe_set_bindings(Bindings, Req) ->
+    livery_req:set_bindings(Bindings, Req).
+
 -spec route_stack(term()) -> livery_middleware:stack().
+route_stack(undefined) ->
+    [];
 route_stack(Meta) when is_map(Meta) ->
     maps:get(middleware, Meta, []);
 route_stack(_Meta) ->
@@ -231,22 +241,18 @@ emit_body(_Adapter, _Stream, _Status, _Hs, taken_over, _Trailers, _EndOpts) ->
     ok;
 emit_body(Adapter, Stream, Status, Hs, empty, _Trailers, EndOpts) ->
     send_headers(Adapter, Stream, Status, Hs, EndOpts#{end_stream => true});
+emit_body(Adapter, Stream, Status, Hs, {full, <<>>}, Trailers, EndOpts) ->
+    send_empty(Adapter, Stream, Status, Hs, Trailers, EndOpts);
+emit_body(Adapter, Stream, Status, Hs, {full, IoData}, Trailers, EndOpts) when
+    is_binary(IoData)
+->
+    emit_full_nonempty(Adapter, Stream, Status, Hs, IoData, Trailers, EndOpts);
 emit_body(Adapter, Stream, Status, Hs, {full, IoData}, Trailers, EndOpts) ->
     case iolist_size(IoData) of
         0 ->
             send_empty(Adapter, Stream, Status, Hs, Trailers, EndOpts);
         _ ->
-            CanCoalesce =
-                Trailers =:= undefined andalso
-                    erlang:function_exported(Adapter, send_full, 5),
-            case CanCoalesce of
-                true ->
-                    %% Coalesce headers + body into one adapter call (and
-                    %% one socket write) when the adapter supports it.
-                    send_full(Adapter, Stream, Status, Hs, IoData, EndOpts#{end_stream => true});
-                false ->
-                    emit_full_granular(Adapter, Stream, Status, Hs, IoData, Trailers)
-            end
+            emit_full_nonempty(Adapter, Stream, Status, Hs, IoData, Trailers, EndOpts)
     end;
 emit_body(Adapter, Stream, Status, Hs, {chunked, Producer}, Trailers, _EndOpts) ->
     case send_headers(Adapter, Stream, Status, Hs, #{end_stream => false}) of
@@ -285,6 +291,18 @@ emit_body(Adapter, Stream, _Status, _Hs, {upgrade, _Kind, _State}, _Trailers, _E
     %% Upgrades are handled at the adapter level (livery_ws, livery_wt).
     reset(Adapter, Stream, upgrade_not_handled_at_emit),
     {error, not_implemented}.
+
+%% A non-empty full response: coalesce into one adapter call when the
+%% adapter supports `send_full/5' and no trailers follow.
+emit_full_nonempty(Adapter, Stream, Status, Hs, IoData, undefined, EndOpts) ->
+    case erlang:function_exported(Adapter, send_full, 5) of
+        true ->
+            send_full(Adapter, Stream, Status, Hs, IoData, EndOpts#{end_stream => true});
+        false ->
+            emit_full_granular(Adapter, Stream, Status, Hs, IoData, undefined)
+    end;
+emit_full_nonempty(Adapter, Stream, Status, Hs, IoData, Trailers, _EndOpts) ->
+    emit_full_granular(Adapter, Stream, Status, Hs, IoData, Trailers).
 
 %% A response without body bytes: the headers end the stream, unless
 %% trailers follow them.
@@ -466,8 +484,8 @@ set_content_length(Hs, Length) ->
 
 -spec has_header(binary(), [{binary(), iodata()}]) -> boolean().
 has_header(Name, Hs) ->
-    Lower = string:lowercase(Name),
-    lists:any(fun({K, _}) -> string:lowercase(K) =:= Lower end, Hs).
+    Lower = livery_ascii:lowercase(Name),
+    lists:any(fun({K, _}) -> livery_ascii:lowercase(K) =:= Lower end, Hs).
 
 -spec stream_file(
     module(),

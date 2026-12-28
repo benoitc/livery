@@ -48,7 +48,11 @@ stack, and `routes/1` reconstructs the flat route list from any router.
     static = #{} :: #{binary() => #node{}},
     param = undefined :: undefined | {binary(), #node{}},
     wildcard = undefined :: undefined | {binary(), handlers()},
-    handlers = #{} :: handlers()
+    handlers = #{} :: handlers(),
+    %% Root-only exact lookup table for pure-static paths (no `:param' or
+    %% `*wildcard' segments). Lets `match/3' resolve static routes in one
+    %% map lookup without splitting the path or walking the trie.
+    exact = #{} :: #{binary() => handlers()}
 }).
 
 -type handlers() :: #{method() => {handler(), meta()}}.
@@ -72,7 +76,8 @@ the same Method+Pattern replace the previous entry.
 -spec add(method(), pattern(), handler(), meta(), router()) -> router().
 add(Method, Pattern, Handler, Meta, Router) ->
     Segments = split(Pattern),
-    insert(Segments, Method, Handler, Meta, Router).
+    Router1 = insert(Segments, Method, Handler, Meta, Router),
+    add_exact(Segments, Method, Handler, Meta, Router1).
 
 -doc "Build a router from a list of routes in one shot.".
 -spec compile([
@@ -96,13 +101,18 @@ compile(Routes) ->
     {ok, handler(), bindings(), meta()}
     | {error, not_found}
     | {error, {method_not_allowed, [method()]}}.
-match(Method, Path, Router) ->
-    Segments = split(Path),
-    case walk(Segments, Router, #{}) of
-        {match, Handlers, Bindings} ->
-            pick_handler(Method, Handlers, Bindings);
-        nomatch ->
-            {error, not_found}
+match(Method, Path, #node{exact = Exact} = Router) ->
+    case maps:find(Path, Exact) of
+        {ok, Handlers} ->
+            pick_handler(Method, Handlers, #{});
+        error ->
+            Segments = split(Path),
+            case walk(Segments, Router, #{}) of
+                {match, Handlers, Bindings} ->
+                    pick_handler(Method, Handlers, Bindings);
+                nomatch ->
+                    {error, not_found}
+            end
     end.
 
 %%====================================================================
@@ -282,6 +292,26 @@ split(Path) when is_binary(Path) ->
 -spec join([binary(), ...]) -> binary().
 join([S]) -> S;
 join(Segs) -> iolist_to_binary(lists:join(<<"/">>, Segs)).
+
+-spec add_exact([binary()], method(), handler(), meta(), #node{}) -> #node{}.
+add_exact(Segments, Method, Handler, Meta, #node{exact = Exact} = Router) ->
+    case is_static_segments(Segments) of
+        true ->
+            Path = route_pattern(lists:reverse(Segments)),
+            Hs0 = maps:get(Path, Exact, #{}),
+            Router#node{exact = maps:put(Path, maps:put(Method, {Handler, Meta}, Hs0), Exact)};
+        false ->
+            Router
+    end.
+
+-spec is_static_segments([binary()]) -> boolean().
+is_static_segments([]) ->
+    true;
+is_static_segments([Seg | Rest]) ->
+    case classify(Seg) of
+        {static, _} -> is_static_segments(Rest);
+        _ -> false
+    end.
 
 -spec classify(binary()) -> {static, binary()} | {param, binary()} | {wildcard, binary()}.
 classify(<<$:, Name/binary>>) when byte_size(Name) > 0 -> {param, Name};

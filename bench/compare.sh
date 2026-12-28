@@ -9,6 +9,8 @@
 #   bytes10k   GET  /bytes/10240 10 KiB body
 #   bytes100k  GET  /bytes/102400  100 KiB body
 #   echo       POST /echo        decode + echo a small JSON body
+#   form       POST /form        4 KiB URL-encoded form decode
+#   gzip       GET  /gzip        4 KiB JSON compressed with gzip
 #
 # Each server runs out of process on its own port; an external client
 # drives it, so all three are treated identically and the load generator
@@ -36,13 +38,15 @@ SWEEP="${SWEEP:-0}"
 CERT="$PWD/test/certs/cert.pem"
 KEY="$PWD/test/certs/key.pem"
 
-# name:method:path for each workload. echo carries a JSON body.
+# name:method:path for each workload. echo/form carry bodies, gzip sets Accept-Encoding.
 WORKLOADS=(
     "tiny:GET:/"
     "bytes1k:GET:/bytes/1024"
     "bytes10k:GET:/bytes/10240"
     "bytes100k:GET:/bytes/102400"
     "echo:POST:/echo"
+    "form:POST:/form"
+    "gzip:GET:/gzip"
 )
 ECHO_BODY='{"name":"ada","tags":["one","two","three"],"n":42,"ok":true}'
 
@@ -65,6 +69,19 @@ wrk.body   = [[$ECHO_BODY]]
 wrk.headers["Content-Type"] = "application/json"
 LUA
 
+# Generate ~4 KiB URL-encoded form body matching livery_bench:ref_form_body/0.
+FORM_BODY=""
+for i in $(seq 1 90); do
+    [ "$i" -gt 1 ] && FORM_BODY+="&"
+    FORM_BODY+="field_${i}=hello+world%21+item%2F${i}%20bench+value+$((i * 17))"
+done
+printf '%s' "$FORM_BODY" >"$TMP/body.form"
+cat >"$TMP/form.lua" <<LUA
+wrk.method = "POST"
+wrk.body   = [[$FORM_BODY]]
+wrk.headers["Content-Type"] = "application/x-www-form-urlencoded"
+LUA
+
 cleanup() { [ -n "${SERVER_PID:-}" ] && kill "$SERVER_PID" 2>/dev/null || true; rm -rf "$TMP"; }
 trap cleanup EXIT
 SERVER_PID=""
@@ -79,21 +96,31 @@ wait_ready() { # mode port
 }
 
 # Run one workload and echo "req/s" (a bare number), printing the raw line.
-drive_rps() { # mode port method path conns
-    local mode="$1" port="$2" method="$3" path="$4" conns="$5" out rps
+drive_rps() { # mode port name method path conns
+    local mode="$1" port="$2" name="$3" method="$4" path="$5" conns="$6" out rps
     if [ "$mode" = h1 ]; then
-        if [ "$method" = POST ]; then
-            out=$(wrk -t"$THREADS" -c"$conns" -d"${DUR}s" -s "$TMP/post.lua" "http://127.0.0.1:$port$path" 2>&1)
-        else
-            out=$(wrk -t"$THREADS" -c"$conns" -d"${DUR}s" "http://127.0.0.1:$port$path" 2>&1)
-        fi
+        case "$name" in
+            echo)
+                out=$(wrk -t"$THREADS" -c"$conns" -d"${DUR}s" -s "$TMP/post.lua" "http://127.0.0.1:$port$path" 2>&1) ;;
+            form)
+                out=$(wrk -t"$THREADS" -c"$conns" -d"${DUR}s" -s "$TMP/form.lua" "http://127.0.0.1:$port$path" 2>&1) ;;
+            gzip)
+                out=$(wrk -t"$THREADS" -c"$conns" -d"${DUR}s" -H "Accept-Encoding: gzip" "http://127.0.0.1:$port$path" 2>&1) ;;
+            *)
+                out=$(wrk -t"$THREADS" -c"$conns" -d"${DUR}s" "http://127.0.0.1:$port$path" 2>&1) ;;
+        esac
         rps=$(printf '%s\n' "$out" | grep -oE 'Requests/sec: *[0-9.]+' | grep -oE '[0-9.]+$' | head -1)
     else
-        if [ "$method" = POST ]; then
-            out=$(h2load -t"$THREADS" -c"$conns" -m"$STREAMS" -D"$DUR" -d "$TMP/body.json" "https://127.0.0.1:$port$path" 2>&1)
-        else
-            out=$(h2load -t"$THREADS" -c"$conns" -m"$STREAMS" -D"$DUR" "https://127.0.0.1:$port$path" 2>&1)
-        fi
+        case "$name" in
+            echo)
+                out=$(h2load -t"$THREADS" -c"$conns" -m"$STREAMS" -D"$DUR" -d "$TMP/body.json" -H "content-type: application/json" "https://127.0.0.1:$port$path" 2>&1) ;;
+            form)
+                out=$(h2load -t"$THREADS" -c"$conns" -m"$STREAMS" -D"$DUR" -d "$TMP/body.form" -H "content-type: application/x-www-form-urlencoded" "https://127.0.0.1:$port$path" 2>&1) ;;
+            gzip)
+                out=$(h2load -t"$THREADS" -c"$conns" -m"$STREAMS" -D"$DUR" -H "accept-encoding: gzip" "https://127.0.0.1:$port$path" 2>&1) ;;
+            *)
+                out=$(h2load -t"$THREADS" -c"$conns" -m"$STREAMS" -D"$DUR" "https://127.0.0.1:$port$path" 2>&1) ;;
+        esac
         rps=$(printf '%s\n' "$out" | grep -oE '[0-9.]+ req/s' | grep -oE '^[0-9.]+' | head -1)
     fi
     echo "${rps:-0}"
@@ -125,7 +152,7 @@ run_matrix() { # mode servers...
         if ! wait_ready "$mode" "$port"; then echo "$server ($mode) not ready" >&2; stop_server; continue; fi
         for wl in "${WORKLOADS[@]}"; do
             name="${wl%%:*}"; method="$(echo "$wl" | cut -d: -f2)"; path="${wl##*:}"
-            rps=$(drive_rps "$mode" "$port" "$method" "$path" "$CONN")
+            rps=$(drive_rps "$mode" "$port" "$name" "$method" "$path" "$CONN")
             printf '%-8s %-10s %-10s %12s req/s\n' "$mode" "$server" "$name" "$rps"
             echo "$mode $server $name $rps" >>"$RESULTS"
         done
@@ -154,7 +181,7 @@ if [ "$SWEEP" = 1 ]; then
         start_server h1 "$server" 9140
         if wait_ready h1 9140; then
             for c in 16 64 256 1024; do
-                rps=$(drive_rps h1 9140 GET / "$c")
+                rps=$(drive_rps h1 9140 tiny GET / "$c")
                 printf '%-8s c=%-5s %12s req/s\n' "$server" "$c" "$rps"
             done
         fi
@@ -168,7 +195,7 @@ echo "##### Summary (req/s) #####"
 awk '
 { rps[$1","$2","$3]=$4; servers[$2]=1; wl[$3]=1; modes[$1]=1 }
 END {
-    norder="tiny bytes1k bytes10k bytes100k echo"; nw=split(norder, W, " ")
+    norder="tiny bytes1k bytes10k bytes100k echo form gzip"; nw=split(norder, W, " ")
     sorder="livery cowboy bandit"; ns=split(sorder, S, " ")
     morder="h1 h2"; nm=split(morder, M, " ")
     for (mi=1; mi<=nm; mi++) {

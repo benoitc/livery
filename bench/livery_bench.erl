@@ -33,11 +33,13 @@ run() ->
     run(#{}).
 
 %% @doc Run the benchmark for one protocol. Options: `protocol'
-%% (`h1' | `h2' | `h3', default `h1'), `connections', `duration_ms',
-%% `warmup_ms', `port'.
+%% (`h1' | `h2' | `h3', default `h1'), `workload' (`tiny' | `bytes1k' |
+%% `bytes10k' | `bytes100k' | `echo' | `form' | `gzip', default `tiny'),
+%% `connections', `duration_ms', `warmup_ms', `port'.
 run(Opts) ->
     Protocol = maps:get(protocol, Opts, h1),
     Server = maps:get(server, Opts, livery),
+    Workload = maps:get(workload, Opts, tiny),
     Conns = maps:get(connections, Opts, 50),
     Duration = maps:get(duration_ms, Opts, 3000),
     Warmup = maps:get(warmup_ms, Opts, 500),
@@ -46,11 +48,12 @@ run(Opts) ->
     {ok, Listener} = start_listener(Server, Protocol, Opts),
     try
         Port = listener_port(Server, Protocol, Listener),
+        ReqSpec = build_req_spec(Workload),
         %% warmup, discarded
-        _ = drive(Protocol, Port, Conns, Warmup),
-        {Lats, Count, Reconns} = drive(Protocol, Port, Conns, Duration),
+        _ = drive(Protocol, Port, ReqSpec, Conns, Warmup),
+        {Lats, Count, Reconns} = drive(Protocol, Port, ReqSpec, Conns, Duration),
         Metrics0 = metrics(Protocol, Lats, Count, Reconns, Duration, Conns),
-        Metrics = Metrics0#{server => Server},
+        Metrics = Metrics0#{server => Server, workload => Workload},
         report(Metrics),
         Metrics
     after
@@ -70,8 +73,9 @@ profile(Protocol, NReqs) ->
         Port = listener_port(livery, Protocol, Listener),
         {ok, Handle} = connect(Protocol, Port),
         Dest = "/tmp/livery_" ++ atom_to_list(Protocol) ++ ".fprof",
+        ReqSpec = build_req_spec(tiny),
         fprof:trace([start, {procs, all}]),
-        _ = [do_request(Protocol, Handle) || _ <- lists:seq(1, NReqs)],
+        _ = [do_request(Protocol, Handle, ReqSpec) || _ <- lists:seq(1, NReqs)],
         fprof:trace(stop),
         fprof:profile(),
         fprof:analyse([{dest, Dest}, {sort, own}, {cols, 120}, {totals, true}]),
@@ -182,7 +186,7 @@ compare(Baseline, Current) ->
 %% @doc Print a metrics map.
 report(M) ->
     io:format(
-        "~n=== livery_bench (~p / ~p) ===~n"
+        "~n=== livery_bench (~p / ~p / ~p) ===~n"
         "connections : ~p~n"
         "duration    : ~p ms~n"
         "requests    : ~p (~p reconnects)~n"
@@ -194,6 +198,7 @@ report(M) ->
         [
             maps:get(server, M, livery),
             maps:get(protocol, M),
+            maps:get(workload, M, tiny),
             maps:get(connections, M),
             maps:get(duration_ms, M),
             maps:get(requests, M),
@@ -235,20 +240,44 @@ ensure_started(livery, h3) ->
 ensure_started(cowboy, _Protocol) ->
     application:ensure_all_started(cowboy).
 
-%% The reference handler covers three workloads so the benchmark can
+%% The reference handler covers five workloads so the benchmark can
 %% exercise more than a static GET: a tiny JSON GET (`/`), a sized
-%% response (`GET /bytes/<n>`), and a JSON echo (`POST /echo`).
+%% response (`GET /bytes/<n>`), a JSON echo (`POST /echo`), a 4 KiB
+%% URL-encoded form decode (`POST /form` via `livery_ext:read_form/1`),
+%% and a 4 KiB gzip-compressed JSON response (`GET /gzip` through
+%% `{livery_compress, #{}}`).
 ref_handler() ->
+    GzipHandler = livery_middleware:compile(
+        [{livery_compress, #{}}],
+        fun ref_gzip_handler/1
+    ),
     fun(Req) ->
         case {livery_req:method(Req), livery_req:path(Req)} of
             {<<"POST">>, <<"/echo">>} ->
                 livery_resp:json(200, ref_read_body(Req));
+            {<<"POST">>, <<"/form">>} ->
+                ref_form_handler(Req);
+            {<<"GET">>, <<"/gzip">>} ->
+                GzipHandler(Req);
             {<<"GET">>, <<"/bytes/", N/binary>>} ->
                 livery_resp:text(200, ref_payload(binary_to_integer(N)));
             _ ->
                 livery_resp:json(200, <<"{\"ok\":true}">>)
         end
     end.
+
+ref_form_handler(Req) ->
+    case livery_ext:read_form(Req) of
+        {ok, Pairs} ->
+            livery_resp:json(200, [
+                <<"{\"count\":">>, integer_to_binary(length(Pairs)), <<"}">>
+            ]);
+        {error, _} ->
+            livery_resp:text(400, <<"bad form">>)
+    end.
+
+ref_gzip_handler(_Req) ->
+    livery_resp:json(200, ref_gzip_payload()).
 
 %% Serve a cached payload of the requested size. Building it once (not per
 %% request) keeps the sized-response workloads on the write path instead of
@@ -261,6 +290,41 @@ ref_payload(Size) ->
             Payload;
         Payload ->
             Payload
+    end.
+
+%% Cached ~4 KiB compressible JSON payload for `GET /gzip`.
+ref_gzip_payload() ->
+    case persistent_term:get({bench_payload, gzip_4k}, undefined) of
+        undefined ->
+            Row =
+                <<"{\"id\":1001,\"name\":\"livery-bench\",\"tags\":[\"http1\",\"http2\",\"http3\"],\"active\":true,\"score\":98.5,\"note\":\"compressible-json-row\"},">>,
+            Payload = <<"[", (binary:copy(Row, 30))/binary, "{\"id\":1031,\"name\":\"last\"}]">>,
+            persistent_term:put({bench_payload, gzip_4k}, Payload),
+            Payload;
+        Payload ->
+            Payload
+    end.
+
+%% Cached ~4 KiB application/x-www-form-urlencoded payload for `POST /form`.
+ref_form_body() ->
+    case persistent_term:get({bench_payload, form_4k}, undefined) of
+        undefined ->
+            Pairs = [
+                iolist_to_binary([
+                    <<"field_">>,
+                    integer_to_binary(I),
+                    <<"=hello+world%21+item%2F">>,
+                    integer_to_binary(I),
+                    <<"%20bench+value+">>,
+                    integer_to_binary(I * 17)
+                ])
+             || I <- lists:seq(1, 90)
+            ],
+            Body = iolist_to_binary(lists:join(<<"&">>, Pairs)),
+            persistent_term:put({bench_payload, form_4k}, Body),
+            Body;
+        Body ->
+            Body
     end.
 
 ref_read_body(Req) ->
@@ -378,11 +442,60 @@ load_certs() ->
 %% Load driver
 %%====================================================================
 
-drive(Protocol, Port, Conns, Duration) ->
+build_req_spec(tiny) ->
+    make_req_spec(<<"GET">>, <<"/">>, [], <<>>);
+build_req_spec(bytes1k) ->
+    make_req_spec(<<"GET">>, <<"/bytes/1024">>, [], <<>>);
+build_req_spec(bytes10k) ->
+    make_req_spec(<<"GET">>, <<"/bytes/10240">>, [], <<>>);
+build_req_spec(bytes100k) ->
+    make_req_spec(<<"GET">>, <<"/bytes/102400">>, [], <<>>);
+build_req_spec(echo) ->
+    Body = <<"{\"name\":\"ada\",\"tags\":[\"one\",\"two\",\"three\"],\"n\":42,\"ok\":true}">>,
+    make_req_spec(<<"POST">>, <<"/echo">>, [{<<"content-type">>, <<"application/json">>}], Body);
+build_req_spec(form) ->
+    Body = ref_form_body(),
+    make_req_spec(
+        <<"POST">>,
+        <<"/form">>,
+        [{<<"content-type">>, <<"application/x-www-form-urlencoded">>}],
+        Body
+    );
+build_req_spec(gzip) ->
+    make_req_spec(<<"GET">>, <<"/gzip">>, [{<<"accept-encoding">>, <<"gzip">>}], <<>>).
+
+make_req_spec(<<"GET">>, <<"/">>, [], <<>>) ->
+    #{
+        method => <<"GET">>,
+        path => <<"/">>,
+        headers => [{<<"host">>, <<"bench">>}],
+        body => <<>>,
+        raw_h1 => ?RAW_REQUEST
+    };
+make_req_spec(Method, Path, ExtraHeaders, Body) ->
+    CLHeader =
+        case byte_size(Body) of
+            0 -> [];
+            N -> [{<<"content-length">>, integer_to_binary(N)}]
+        end,
+    Headers = [{<<"host">>, <<"bench">>} | ExtraHeaders ++ CLHeader],
+    HeaderLines = [[K, <<": ">>, V, <<"\r\n">>] || {K, V} <- Headers],
+    RawH1 = iolist_to_binary([
+        Method, <<" ">>, Path, <<" HTTP/1.1\r\n">>, HeaderLines, <<"\r\n">>, Body
+    ]),
+    #{
+        method => Method,
+        path => Path,
+        headers => Headers,
+        body => Body,
+        raw_h1 => RawH1
+    }.
+
+drive(Protocol, Port, ReqSpec, Conns, Duration) ->
     Parent = self(),
     Deadline = erlang:monotonic_time(millisecond) + Duration,
     Pids = [
-        spawn_link(fun() -> worker(Parent, Protocol, Port, Deadline) end)
+        spawn_link(fun() -> worker(Parent, Protocol, Port, ReqSpec, Deadline) end)
      || _ <- lists:seq(1, Conns)
     ],
     collect(Pids, [], 0, 0).
@@ -400,13 +513,14 @@ collect([Pid | Rest], Lats, Count, Reconns) ->
             )
     end.
 
-worker(Parent, Protocol, Port, Deadline) ->
+worker(Parent, Protocol, Port, ReqSpec, Deadline) ->
     case connect(Protocol, Port) of
         {ok, Handle} ->
             Acc = loop(
                 Protocol,
                 Port,
                 Handle,
+                ReqSpec,
                 Deadline,
                 #{lats => [], count => 0, reconns => 0}
             ),
@@ -418,17 +532,17 @@ worker(Parent, Protocol, Port, Deadline) ->
 %% On a request error (e.g. an HTTP/2 connection hitting its
 %% per-connection stream limit) reconnect and keep going; count the
 %% reconnect separately rather than aborting the worker.
-loop(Protocol, Port, Handle, Deadline, Acc) ->
+loop(Protocol, Port, Handle, ReqSpec, Deadline, Acc) ->
     case erlang:monotonic_time(millisecond) >= Deadline of
         true ->
             close(Protocol, Handle),
             Acc;
         false ->
             Start = erlang:monotonic_time(microsecond),
-            case do_request(Protocol, Handle) of
+            case do_request(Protocol, Handle, ReqSpec) of
                 ok ->
                     Lat = erlang:monotonic_time(microsecond) - Start,
-                    loop(Protocol, Port, Handle, Deadline, Acc#{
+                    loop(Protocol, Port, Handle, ReqSpec, Deadline, Acc#{
                         lats := [Lat | maps:get(lats, Acc)],
                         count := maps:get(count, Acc) + 1
                     });
@@ -437,7 +551,7 @@ loop(Protocol, Port, Handle, Deadline, Acc) ->
                     Acc1 = Acc#{reconns := maps:get(reconns, Acc) + 1},
                     case connect(Protocol, Port) of
                         {ok, Handle2} ->
-                            loop(Protocol, Port, Handle2, Deadline, Acc1);
+                            loop(Protocol, Port, Handle2, ReqSpec, Deadline, Acc1);
                         {error, _} ->
                             Acc1
                     end
@@ -469,28 +583,48 @@ close(h3, Conn) ->
     catch quic_h3:close(Conn),
     ok.
 
-do_request(h1, Sock) ->
-    case gen_tcp:send(Sock, ?RAW_REQUEST) of
+do_request(h1, Sock, #{raw_h1 := RawReq}) ->
+    case gen_tcp:send(Sock, RawReq) of
         ok -> read_response(Sock, <<>>);
         Error -> Error
     end;
-do_request(h2, Conn) ->
-    try h2:request(Conn, <<"GET">>, <<"/">>, [{<<"host">>, <<"bench">>}]) of
+do_request(h2, Conn, #{method := Method, path := Path, headers := Headers, body := Body}) ->
+    try
+        case byte_size(Body) of
+            0 -> h2:request(Conn, Method, Path, Headers);
+            _ -> h2:request(Conn, Method, Path, Headers, Body)
+        end
+    of
         {ok, StreamId} -> await_h2(Conn, StreamId);
         Error -> Error
     catch
         exit:{Reason, {gen_statem, call, _}} -> {error, Reason}
     end;
-do_request(h3, Conn) ->
-    Headers = [
-        {<<":method">>, <<"GET">>},
-        {<<":path">>, <<"/">>},
+do_request(h3, Conn, #{method := Method, path := Path, headers := Headers, body := Body}) ->
+    Extra = [KV || {K, _} = KV <- Headers, K =/= <<"host">>],
+    Pseudo = [
+        {<<":method">>, Method},
+        {<<":path">>, Path},
         {<<":scheme">>, <<"https">>},
         {<<":authority">>, <<"localhost">>}
+        | Extra
     ],
-    case quic_h3:request(Conn, Headers, #{end_stream => true}) of
-        {ok, StreamId} -> await_h3(Conn, StreamId);
-        Error -> Error
+    case byte_size(Body) of
+        0 ->
+            case quic_h3:request(Conn, Pseudo, #{end_stream => true}) of
+                {ok, StreamId} -> await_h3(Conn, StreamId);
+                Error -> Error
+            end;
+        _ ->
+            case quic_h3:request(Conn, Pseudo, #{end_stream => false}) of
+                {ok, StreamId} ->
+                    case quic_h3:send_data(Conn, StreamId, Body, true) of
+                        ok -> await_h3(Conn, StreamId);
+                        Error -> Error
+                    end;
+                Error ->
+                    Error
+            end
     end.
 
 await_h2(Conn, StreamId) ->

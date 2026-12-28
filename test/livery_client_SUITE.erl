@@ -26,7 +26,11 @@
     no_content_response/1,
     head_request/1,
     retry_after_layer/1,
-    truncated_body/1
+    truncated_body/1,
+    streamed_empty_body_framing/1,
+    streamed_empty_body_caller_framing/1,
+    streamed_request_body_chunked/1,
+    unstreamed_empty_body_framing/1
 ]).
 
 all() ->
@@ -50,7 +54,11 @@ all() ->
         no_content_response,
         head_request,
         retry_after_layer,
-        truncated_body
+        truncated_body,
+        streamed_empty_body_framing,
+        streamed_empty_body_caller_framing,
+        streamed_request_body_chunked,
+        unstreamed_empty_body_framing
     ].
 
 init_per_suite(Config) ->
@@ -372,9 +380,139 @@ truncated_body(_Config) ->
     C = livery_client:new(#{base_url => Base}),
     ?assertEqual({error, {closed, <<"abc">>}}, livery_client:get(C, <<"/">>)).
 
+%% A request without a body says so, whatever its method: an empty chunked
+%% body can be left unread by the server, whose close then resets the
+%% connection and cuts the response.
+streamed_empty_body_framing(_Config) ->
+    [
+        begin
+            {Head, Rest} = streamed_request(Method, #{}),
+            ?assertEqual([], header_values(<<"transfer-encoding">>, Head)),
+            ?assertEqual([<<"0">>], header_values(<<"content-length">>, Head)),
+            ?assertEqual(<<>>, Rest)
+        end
+     || Method <- [get, delete, post]
+    ].
+
+%% Framing the caller set is left alone, whatever the case of its name.
+streamed_empty_body_caller_framing(_Config) ->
+    {Head, _} = streamed_request(get, #{headers => [{<<"Content-LENGTH">>, <<"0">>}]}),
+    ?assertEqual([<<"0">>], header_values(<<"content-length">>, Head)),
+    ?assertEqual([], header_values(<<"transfer-encoding">>, Head)),
+    {Head1, _} = streamed_request(get, #{headers => [{<<"Transfer-ENCODING">>, <<"chunked">>}]}),
+    ?assertEqual([<<"chunked">>], header_values(<<"transfer-encoding">>, Head1)),
+    ?assertEqual([], header_values(<<"content-length">>, Head1)).
+
+%% The length of a produced body is unknown, so it stays chunked.
+streamed_request_body_chunked(_Config) ->
+    Body = {stream, producer([<<"one,">>, <<"two,">>, <<"three">>])},
+    {Head, Rest} = streamed_request(post, #{body => Body}),
+    ?assertEqual([<<"chunked">>], header_values(<<"transfer-encoding">>, Head)),
+    ?assertEqual([], header_values(<<"content-length">>, Head)),
+    ?assertEqual(<<"one,two,three">>, decode_chunked(Rest)).
+
+%% The buffered and push paths send no chunked body either.
+unstreamed_empty_body_framing(_Config) ->
+    [
+        begin
+            {Head, Rest} = captured_request(get, Opts),
+            ?assertEqual([], header_values(<<"transfer-encoding">>, Head)),
+            ?assertEqual(<<>>, Rest)
+        end
+     || Opts <- [#{}, #{stream_to => self()}]
+    ].
+
 %%====================================================================
 %% Helpers
 %%====================================================================
+
+streamed_request(Method, Opts) ->
+    captured_request(Method, Opts#{stream => true}).
+
+%% Send a request to a raw socket and return what the server received: the
+%% header lines, and every byte after them.
+captured_request(Method, Opts) ->
+    Self = self(),
+    Tag = make_ref(),
+    {ok, LSock} = gen_tcp:listen(0, [binary, {ip, {127, 0, 0, 1}}, {active, false}]),
+    {ok, Port} = inet:port(LSock),
+    _ = spawn_link(fun() ->
+        {ok, Sock} = gen_tcp:accept(LSock, 5000),
+        {Head, Rest0} = recv_head(Sock, <<>>),
+        Rest = recv_chunked(Sock, header_values(<<"transfer-encoding">>, Head), Rest0),
+        ok = gen_tcp:send(
+            Sock, <<"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\nok">>
+        ),
+        %% The client closes once it has read the response, so anything it
+        %% sent after its headers is here by then.
+        Self ! {Tag, Head, recv_until_closed(Sock, Rest)},
+        gen_tcp:close(LSock)
+    end),
+    Base = iolist_to_binary([<<"http://127.0.0.1:">>, integer_to_binary(Port)]),
+    C = livery_client:new(#{base_url => Base}),
+    {ok, Resp} = livery_client:request(C, Method, <<"/">>, Opts),
+    ok = drain_response(livery_client:body(Resp)),
+    receive
+        {Tag, Head, Rest} -> {Head, Rest}
+    after 5000 -> ct:fail(no_request)
+    end.
+
+drain_response({full, <<"ok">>}) ->
+    ok;
+drain_response({stream, Reader}) ->
+    {ok, <<"ok">>} = livery_client:read_body(Reader),
+    ok;
+drain_response({push, Ref}) ->
+    {200, _} = recv_status(Ref),
+    <<"ok">> = recv_until_done(Ref, []),
+    ok.
+
+recv_head(Sock, Acc) ->
+    case binary:split(Acc, <<"\r\n\r\n">>) of
+        [Head, Rest] ->
+            [_RequestLine | Lines] = binary:split(Head, <<"\r\n">>, [global]),
+            {Lines, Rest};
+        [_] ->
+            {ok, Data} = gen_tcp:recv(Sock, 0, 5000),
+            recv_head(Sock, <<Acc/binary, Data/binary>>)
+    end.
+
+%% Read a chunked body up to its last chunk before answering.
+recv_chunked(_Sock, [], Acc) ->
+    Acc;
+recv_chunked(Sock, Chunked, Acc) ->
+    case binary:longest_common_suffix([Acc, <<"0\r\n\r\n">>]) of
+        5 ->
+            Acc;
+        _ ->
+            {ok, Data} = gen_tcp:recv(Sock, 0, 5000),
+            recv_chunked(Sock, Chunked, <<Acc/binary, Data/binary>>)
+    end.
+
+recv_until_closed(Sock, Acc) ->
+    case gen_tcp:recv(Sock, 0, 5000) of
+        {ok, Data} -> recv_until_closed(Sock, <<Acc/binary, Data/binary>>);
+        {error, closed} -> Acc
+    end.
+
+header_values(Name, Lines) ->
+    [
+        string:trim(Value)
+     || Line <- Lines,
+        [Field, Value] <- [binary:split(Line, <<":">>)],
+        string:lowercase(Field) =:= Name
+    ].
+
+decode_chunked(Bin) ->
+    [Size, Rest] = binary:split(Bin, <<"\r\n">>),
+    case binary_to_integer(Size, 16) of
+        0 ->
+            <<"\r\n">> = Rest,
+            <<>>;
+        N ->
+            <<Chunk:N/binary, "\r\n", Next/binary>> = Rest,
+            <<Chunk/binary, (decode_chunked(Next))/binary>>
+    end.
 
 %% Answer one request with Reply, then close the socket.
 truncating_server(Reply) ->

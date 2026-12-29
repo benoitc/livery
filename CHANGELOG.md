@@ -41,8 +41,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request instead of two) and reads cached peer address and client
   certificate metadata directly from `h1` without per-request lookups.
   `livery_h2` reads cached peer address and client certificate metadata
-  directly from `h2` and enables manual receive flow control from the
-  first byte of each stream. `livery_req_sup` shards worker exit
+  directly from `h2`, enables manual receive flow control from the first
+  byte of each stream, and defaults the HTTP/2 connection receive window
+  to 1 MiB (while keeping each stream bounded to its 64 KiB manual
+  window). `livery_translator` batches receive flow-control credit to
+  half the stream receive window across HTTP/1.1, HTTP/2, and HTTP/3 to
+  cut per-chunk `consume` calls and `WINDOW_UPDATE` frames on large
+  streaming uploads. `livery_req_sup` shards worker exit
   monitoring per scheduler and pre-sizes worker heaps so sustained high
   multiplexed request rates do not lag the in-flight counter or shed
   requests with false `503` responses.

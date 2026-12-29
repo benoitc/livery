@@ -60,6 +60,7 @@ You do not call it directly.
     stream_id => term(),
     conn := pid(),
     credit => none | fun((non_neg_integer()) -> term()),
+    credit_threshold => non_neg_integer(),
     on_abandoned := none | fun(() -> term())
 }.
 
@@ -89,6 +90,8 @@ You do not call it directly.
     max :: non_neg_integer() | infinity,
     body = {accepting, 0} ::
         {accepting, non_neg_integer()} | finished | dropping | dropped,
+    credit_pending = 0 :: non_neg_integer(),
+    credit_threshold = 0 :: non_neg_integer(),
     callbacks = [] :: [fun(() -> term())],
     fired = false :: boolean(),
     wire :: wire()
@@ -149,6 +152,7 @@ translate(Worker, #{body_ref := BodyRef, disc_ref := DiscRef, max_body := Max, w
         body_ref = BodyRef,
         disc_ref = DiscRef,
         max = Max,
+        credit_threshold = maps:get(credit_threshold, Wire, 0),
         wire = Wire
     },
     case Wire of
@@ -325,14 +329,32 @@ fire(#t{fired = Fired, worker = Worker, disc_ref = DiscRef, callbacks = Cbs} = T
     T#t{fired = livery_disconnect:fire_once(Fired, Worker, DiscRef, Reason, Cbs)}.
 
 %% The handler read `Bytes' of body: return that credit to the wire
-%% library. Over the limit, no more credit: the client stops after one
-%% window while the handler's 413 goes out.
+%% library once accumulated demand reaches `credit_threshold' (half the
+%% transport's receive window, or 0 for immediate flushing). Batching
+%% avoids a synchronous consume/WINDOW_UPDATE per small socket read while
+%% never stalling a stream whose window is at least twice the threshold.
+%% Over the limit, no more credit: the client stops after one window
+%% while the handler's 413 goes out.
 -spec credit(state(), non_neg_integer()) -> state().
-credit(#t{body = {accepting, _}, wire = #{credit := Credit}} = T, Bytes) when
+credit(
+    #t{
+        body = {accepting, _},
+        credit_pending = Pending,
+        credit_threshold = Threshold,
+        wire = #{credit := Credit}
+    } = T,
+    Bytes
+) when
     is_function(Credit, 1)
 ->
-    _ = Credit(Bytes),
-    T;
+    Total = Pending + Bytes,
+    case Total >= Threshold of
+        true ->
+            _ = Credit(Total),
+            T#t{credit_pending = 0};
+        false ->
+            T#t{credit_pending = Total}
+    end;
 credit(T, _Bytes) ->
     T.
 

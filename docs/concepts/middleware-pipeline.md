@@ -176,10 +176,11 @@ write `meta` for an `after_response` that runs after it.
 
 ## Performance
 
-The pipeline is built per request as a chain of closures: each `Next` is
-`fun(R) -> run(Rest, Handler, R) end`. The BEAM runs these cheaply: per
-request, the pipeline costs a few function calls on top of the real
-work. Keep stacks under about ten entries.
+Listeners and routers compile the middleware stack once with
+`livery_middleware:compile/2` into a chain of nested continuations
+(per-route stacks are compiled at route compile time too). Per request,
+the pipeline runs those calls directly without walking the middleware
+list or allocating fresh closures. Keep stacks under about ten entries.
 
 ## Outbound: the same model, the other direction
 

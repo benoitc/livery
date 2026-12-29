@@ -13,8 +13,8 @@ You do not need to read the whole repository. Read, in this order:
 1. [Design](../design.md), for the five rules every change is checked
    against. Most review comments come back to one of them.
 2. [Architecture](../concepts/architecture.md), for how a request
-   travels from a listener to your handler and back, and why there are
-   two processes per request.
+   travels from a listener to your handler and back, and why the
+   translator and the worker are kept separate.
 3. The [code map](code-map.md), for where each part lives and which
    tests cover it.
 

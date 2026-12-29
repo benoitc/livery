@@ -172,15 +172,18 @@ means proceed, `{error, send_buffer_full}` means wait a moment and
 retry the same chunk, `{error, closed}` or `{error, send_timeout}`
 means give up.
 
-**Inbound.** You do nothing: every chunk `livery_body:read/2` hands you
-gives its flow-control credit back to the wire library, which lets the
-client send that many more bytes. The client can send one
-flow window ahead of what your handler has read (64 KiB on HTTP/1.1 and
-per stream on HTTP/2 by default, 512 KiB on HTTP/3), then waits. A
-handler that reads slowly holds the client back instead of letting the
-body pile up in memory. If your handler answers without reading the
-whole body, the client is told to stop sending the rest once the
-response is out (on HTTP/1.1 the connection drains it, then closes).
+**Inbound.** You do nothing: as `livery_body:read/2` hands you chunks,
+`livery_translator` batches the flow-control credit (up to half the
+stream window) and returns it to the wire library, which lets the client
+send that many more bytes without a round-trip per small read. The
+client can send one flow window ahead of what your handler has read
+(64 KiB on HTTP/1.1 and per stream on HTTP/2 by default, with a 1 MiB
+HTTP/2 connection window shared across concurrent streams, and 512 KiB
+on HTTP/3), then waits. A handler that reads slowly holds the client
+back instead of letting the body pile up in memory. If your handler
+answers without reading the whole body, the client is told to stop
+sending the rest once the response is out (on HTTP/1.1 the connection
+drains it, then closes).
 
 ## Failure modes
 

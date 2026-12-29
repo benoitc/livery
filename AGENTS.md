@@ -258,18 +258,18 @@ in-flight, then stop).
 
 ### Per-request worker model
 
-Each wire library runs the adapter's handler fun in a process of its
-own for every request. In that process, `livery_translator:serve/2`
-asks `livery_req_sup` (a `gen_server` admission counter, not a
-supervisor) to start a `livery_req_proc` worker with `proc_lib:spawn`,
-then becomes the request's translator: it turns the library's
-`{h1_stream,_}` / `{h2,_}` / `{quic_h3,_}` events into
-`{livery_body, Ref, _}` messages, enforces `max_body`, returns
-flow-control credit as the handler reads, and fires the
-disconnect notice, until the worker exits. Middleware and the handler
-run in the worker, which may block/`receive` (the `cowboy_loop`
-analogue). The reasons are in `docs/concepts/architecture.md`,
-"Design decisions".
+`h1` runs the adapter's handler fun inline inside `h1_server`
+(`handler_mode => inline`), while `h2` and `quic_h3` spawn a process per
+request. In that process, `livery_translator:serve/2` asks
+`livery_req_sup` (an admission counter with per-scheduler monitor
+shards, not a supervisor) to start a `livery_req_proc` worker with
+`proc_lib:spawn_opt`, then acts as the request's translator: it turns
+the library's `{h1,_}` / `{h2,_}` / `{quic_h3,_}` events into
+`{livery_body, Ref, _}` messages, enforces `max_body`, returns batched
+flow-control credit as the handler reads, and fires the disconnect
+notice, until the worker exits. Middleware and the handler run in the
+worker, which may block/`receive` (the `cowboy_loop` analogue). The
+reasons are in `docs/concepts/architecture.md`, "Design decisions".
 
 ### Middleware (Tower/Axum style)
 

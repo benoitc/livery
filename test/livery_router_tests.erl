@@ -220,3 +220,30 @@ layer_prepends_subtree_middleware_test() ->
     %% Stack is prepended, ahead of the route's own middleware.
     ?assertEqual([Mw, {log, undefined}], maps:get(middleware, MetaX)),
     ?assertEqual([Mw], maps:get(middleware, MetaY)).
+
+edge_path_shapes_test() ->
+    R = livery_router:compile([
+        {<<"GET">>, <<"/">>, root},
+        {<<"GET">>, <<"/users/:id">>, show},
+        {<<"GET">>, <<"/files/*path">>, files}
+    ]),
+    ?assertEqual({ok, root, #{}, undefined}, livery_router:match(<<"GET">>, <<"/?a=1">>, R)),
+    ?assertEqual({ok, root, #{}, undefined}, livery_router:match(<<"GET">>, <<"///">>, R)),
+    ?assertEqual(
+        {ok, show, #{<<"id">> => <<"42">>}, undefined},
+        livery_router:match(<<"GET">>, <<"/users/42?x=1">>, R)
+    ),
+    %% Trailing slash introduces an empty segment, so it does not match `:id'.
+    ?assertEqual({error, not_found}, livery_router:match(<<"GET">>, <<"/users/42/">>, R)),
+    ?assertEqual(
+        {ok, files, #{<<"path">> => <<>>}, undefined},
+        livery_router:match(<<"GET">>, <<"/files/">>, R)
+    ),
+    ?assertEqual(
+        {ok, files, #{<<"path">> => <<"a/b/">>}, undefined},
+        livery_router:match(<<"GET">>, <<"/files/a/b/">>, R)
+    ),
+    ?assertEqual(
+        {ok, files, #{<<"path">> => <<"/a/b">>}, undefined},
+        livery_router:match(<<"GET">>, <<"/files//a/b?k=v">>, R)
+    ).

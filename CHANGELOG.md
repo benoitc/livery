@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- HTTP/3 full responses up to 64 KiB now send headers and body in one
+  call (`quic_h3:respond/5`), and `livery_h3` caches the QUIC connection
+  and peer address per connection and skips per-request client-certificate
+  lookups when client authentication is not configured.
+- Single-chunk request bodies now arrive in one message instead of a data
+  chunk followed by an end-of-stream message, reducing work on small POST
+  requests across all protocols.
+- Parameterized and wildcard route matching walks the path in a single
+  pass without allocating a segment list, and `livery:router_handler/1,2`
+  pre-compiles per-route middleware stacks once at startup.
+
 ## [0.18.1] - 2026-12-29
 
 A bug-fix release for the outbound client: requests without a body whose

@@ -48,9 +48,10 @@ adapter gives its wire library at `start/3`. Read
 
 ## The request worker
 
-Two processes per request: the translator turns wire events into body
-messages and enforces `max_body`; the worker runs middleware and the
-handler. Execution enters at `livery_translator:serve/2`. Read
+Two roles per request: the translator (inline in `h1_server` on
+HTTP/1.1, its own process on HTTP/2 and HTTP/3) turns wire events into
+body messages and enforces `max_body`; the worker runs middleware and
+the handler. Execution enters at `livery_translator:serve/2`. Read
 [Request lifecycle](../concepts/request-lifecycle.md) and "Design
 decisions" in [Architecture](../concepts/architecture.md).
 

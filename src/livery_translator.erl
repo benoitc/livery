@@ -105,13 +105,12 @@ through the adapter when the request limit refuses it.
 """.
 -spec serve(livery_req:req(), opts()) -> ok.
 serve(Req, #{adapter := Adapter, stream := Stream, wire := Wire} = Opts) ->
-    BodyRef = make_ref(),
-    DiscRef = make_ref(),
+    Ref = make_ref(),
     Req1 = Req#livery_req{
-        body = {stream, livery_body:new(BodyRef, self())},
+        body = {stream, livery_body:new(Ref, self())},
         raw_query = maps:get(raw_query, Opts),
         notifier_pid = self(),
-        disc_ref = DiscRef,
+        disc_ref = Ref,
         started_at = erlang:monotonic_time(),
         config = maps:get(config, Opts)
     },
@@ -125,8 +124,8 @@ serve(Req, #{adapter := Adapter, stream := Stream, wire := Wire} = Opts) ->
     case Started of
         {ok, Worker} ->
             translate(Worker, #{
-                body_ref => BodyRef,
-                disc_ref => DiscRef,
+                body_ref => Ref,
+                disc_ref => Ref,
                 max_body => maps:get(max_body, Opts),
                 wire => Wire
             });

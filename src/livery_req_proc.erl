@@ -82,8 +82,12 @@ dispatch(#{
 }) ->
     Req = ensure_started_at(Req0),
     ok = livery_disconnect:set_notifier(Req#livery_req.notifier_pid, Req#livery_req.disc_ref),
-    Run = fun() -> run_request(Adapter, Stream, Req, Stack, Handler) end,
-    livery_middleware:with_emit_hooks(Run).
+    Outer = livery_middleware:enter_emit_hooks(),
+    try
+        run_request(Adapter, Stream, Req, Stack, Handler)
+    after
+        livery_middleware:leave_emit_hooks(Outer)
+    end.
 
 -spec run_request(
     module(),

@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Parameterized and wildcard route matching walks the path in a single
   pass without allocating a segment list, and `livery:router_handler/1,2`
   pre-compiles per-route middleware stacks once at startup.
+- `livery_compress` scans and updates response headers in a single pass
+  and fast-paths comma-separated `Accept-Encoding` headers without
+  q-values, cutting middleware overhead on compressed responses.
+- `livery_h2` strips leading pseudo-headers without copying and
+  reversing the regular request header list, and `livery_req_proc` avoids
+  a per-request emit-hook closure allocation.
 
 ## [0.18.1] - 2026-12-29
 

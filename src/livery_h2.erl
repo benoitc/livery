@@ -526,41 +526,49 @@ peer_from_info(_) -> undefined.
 tls_info(PeerCert, ssl) -> livery_tls:info(PeerCert);
 tls_info(_PeerCert, _) -> undefined.
 
-%% Single pass over the headers delivered by `h2` (>= 0.10.2): extract
-%% `:authority' and `:scheme', strip them from the application-visible
-%% list, and synthesize `host' from `:authority' when the client sent none.
+%% RFC 9113 section 8.3 guarantees all pseudo-headers precede regular
+%% headers on the wire, and `h2' validates that before dispatch. Peel the
+%% leading pseudo-headers (`:authority', `:scheme', keeping `:protocol'
+%% if present) so the regular header tail is shared without copying or
+%% reversing the whole list.
 -spec split_h2_headers(h2:headers()) -> {binary(), binary(), h2:headers()}.
 split_h2_headers(Headers) ->
-    split_h2_headers(Headers, <<>>, undefined, false, []).
+    split_h2_headers(Headers, <<>>, undefined, []).
 
--spec split_h2_headers(h2:headers(), binary(), binary() | undefined, boolean(), h2:headers()) ->
+-spec split_h2_headers(h2:headers(), binary(), binary() | undefined, h2:headers()) ->
     {binary(), binary(), h2:headers()}.
-split_h2_headers([], Authority, Scheme0, HasHost, Acc) ->
+split_h2_headers([{<<":authority">>, V} | Rest], <<>>, Scheme, Kept) ->
+    split_h2_headers(Rest, V, Scheme, Kept);
+split_h2_headers([{<<":authority">>, _} | Rest], Authority, Scheme, Kept) ->
+    split_h2_headers(Rest, Authority, Scheme, Kept);
+split_h2_headers([{<<":scheme">>, V} | Rest], Authority, undefined, Kept) ->
+    split_h2_headers(Rest, Authority, V, Kept);
+split_h2_headers([{<<":scheme">>, _} | Rest], Authority, Scheme, Kept) ->
+    split_h2_headers(Rest, Authority, Scheme, Kept);
+split_h2_headers([{<<$:, _/binary>>, _} = H | Rest], Authority, Scheme, Kept) ->
+    split_h2_headers(Rest, Authority, Scheme, [H | Kept]);
+split_h2_headers(Regular, Authority, Scheme0, Kept) ->
     Scheme =
         case Scheme0 of
             undefined -> <<"http">>;
             _ -> Scheme0
         end,
-    Stripped = lists:reverse(Acc),
-    AppHeaders =
-        case {Authority, HasHost} of
-            {<<>>, _} -> Stripped;
-            {_, true} -> Stripped;
-            {_, false} -> [{<<"host">>, Authority} | Stripped]
+    WithKept =
+        case Kept of
+            [] -> Regular;
+            _ -> lists:reverse(Kept, Regular)
         end,
-    {Authority, Scheme, AppHeaders};
-split_h2_headers([{<<":authority">>, V} | Rest], <<>>, Scheme, HasHost, Acc) ->
-    split_h2_headers(Rest, V, Scheme, HasHost, Acc);
-split_h2_headers([{<<":authority">>, _} | Rest], Authority, Scheme, HasHost, Acc) ->
-    split_h2_headers(Rest, Authority, Scheme, HasHost, Acc);
-split_h2_headers([{<<":scheme">>, V} | Rest], Authority, undefined, HasHost, Acc) ->
-    split_h2_headers(Rest, Authority, V, HasHost, Acc);
-split_h2_headers([{<<":scheme">>, _} | Rest], Authority, Scheme, HasHost, Acc) ->
-    split_h2_headers(Rest, Authority, Scheme, HasHost, Acc);
-split_h2_headers([{<<"host">>, _} = H | Rest], Authority, Scheme, _HasHost, Acc) ->
-    split_h2_headers(Rest, Authority, Scheme, true, [H | Acc]);
-split_h2_headers([H | Rest], Authority, Scheme, HasHost, Acc) ->
-    split_h2_headers(Rest, Authority, Scheme, HasHost, [H | Acc]).
+    AppHeaders = maybe_add_host(Authority, Regular, WithKept),
+    {Authority, Scheme, AppHeaders}.
+
+-spec maybe_add_host(binary(), h2:headers(), h2:headers()) -> h2:headers().
+maybe_add_host(<<>>, _Regular, Headers) ->
+    Headers;
+maybe_add_host(Authority, Regular, Headers) ->
+    case lists:keymember(<<"host">>, 1, Regular) of
+        true -> Headers;
+        false -> [{<<"host">>, Authority} | Headers]
+    end.
 
 %% Rebuild the pseudo-header proplist the ws/webtransport handshake
 %% validators read. The adapter delivers method/path/scheme/authority

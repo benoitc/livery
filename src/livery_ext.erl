@@ -158,8 +158,13 @@ drain(Reader, Timeout, MaxSize, Seen, Acc) ->
         {ok, Chunk, Reader1} ->
             Seen1 = Seen + chunk_size(Chunk),
             case Seen1 > MaxSize of
-                true -> {error, {limit, max_size}};
-                false -> drain(Reader1, Timeout, MaxSize, Seen1, [Chunk | Acc])
+                true ->
+                    {error, {limit, max_size}};
+                false ->
+                    case livery_body:ended(Reader1) of
+                        true -> {ok, assemble([Chunk | Acc])};
+                        false -> drain(Reader1, Timeout, MaxSize, Seen1, [Chunk | Acc])
+                    end
             end;
         {done, _Reader1} ->
             {ok, assemble(Acc)};

@@ -6,6 +6,7 @@ The adapter delivers body chunks, trailers, end-of-body, and reset
 notifications as messages to the per-request process:
 
 - `{livery_body, Ref, {data, IoData}}`
+- `{livery_body, Ref, {data_eof, IoData}}`
 - `{livery_body, Ref, {trailers, Headers}}`
 - `{livery_body, Ref, eof}`
 - `{livery_body, Ref, {reset, Reason}}`
@@ -125,16 +126,19 @@ limit(#reader{max = Current} = R, Max) when is_integer(Max), Max >= 0 ->
 
 -doc "Read one chunk from the body, blocking up to `Timeout`.".
 -spec read(reader(), timeout()) -> read_result().
-read(#reader{ended = true} = R, _Timeout) ->
-    {done, R};
 read(#reader{error = E} = R, _Timeout) when E =/= undefined ->
     {error, E, R};
+read(#reader{ended = true} = R, _Timeout) ->
+    {done, R};
 read(#reader{ref = Ref} = R, Timeout) ->
     receive
         {livery_body, Ref, {data, Chunk}} ->
             Size = chunk_size(Chunk),
             ok = credit(R, Size),
-            counted(Chunk, Size, R);
+            counted(Chunk, Size, false, R);
+        {livery_body, Ref, {data_eof, Chunk}} ->
+            Size = chunk_size(Chunk),
+            counted(Chunk, Size, true, R);
         {livery_body, Ref, eof} ->
             {done, R#reader{ended = true}};
         {livery_body, Ref, {trailers, Hs}} ->
@@ -156,13 +160,13 @@ credit(#reader{source = Pid, ref = Ref}, Size) when is_pid(Pid) ->
 credit(#reader{}, _Size) ->
     ok.
 
--spec counted(iodata(), non_neg_integer(), reader()) -> read_result().
-counted(Chunk, Size, #reader{max = Max, seen = Seen} = R) ->
+-spec counted(iodata(), non_neg_integer(), boolean(), reader()) -> read_result().
+counted(Chunk, Size, Ended, #reader{max = Max, seen = Seen} = R) ->
     case Seen + Size of
         Total when is_integer(Max), Total > Max ->
             {error, body_too_large, R#reader{seen = Total, error = body_too_large}};
         Total ->
-            {ok, Chunk, R#reader{seen = Total}}
+            {ok, Chunk, R#reader{seen = Total, ended = Ended}}
     end.
 
 -spec chunk_size(iodata()) -> non_neg_integer().
@@ -203,9 +207,12 @@ read_all_loop(R, Timeout, Max, Seen, Acc) ->
             case is_integer(Max) andalso Seen1 > Max of
                 true ->
                     E = {limit, max_size},
-                    {error, E, R1#reader{error = E}};
+                    {error, E, R1#reader{error = E, ended = false}};
                 false ->
-                    read_all_loop(R1, Timeout, Max, Seen1, [Chunk | Acc])
+                    case R1#reader.ended of
+                        true -> {ok, assemble([Chunk | Acc]), R1};
+                        false -> read_all_loop(R1, Timeout, Max, Seen1, [Chunk | Acc])
+                    end
             end;
         {done, R1} ->
             {ok, assemble(Acc), R1};

@@ -206,3 +206,31 @@ read_without_source_gives_no_credit_test() ->
         after 50 -> none
         end
     ).
+
+read_data_eof_ends_without_credit_test() ->
+    Ref = make_ref(),
+    R = livery_body:new(Ref, self()),
+    self() ! {livery_body, Ref, {data_eof, <<"one-shot">>}},
+    {ok, <<"one-shot">>, R1} = livery_body:read(R, 100),
+    ?assert(livery_body:ended(R1)),
+    ?assertEqual({done, R1}, livery_body:read(R1, 0)),
+    ?assertEqual(
+        none,
+        receive
+            {livery_body_demand, Ref, _} -> got
+        after 50 -> none
+        end
+    ).
+
+read_all_data_eof_and_limit_test() ->
+    Ref = make_ref(),
+    R = livery_body:new(Ref, self()),
+    self() ! {livery_body, Ref, {data_eof, <<"abcdef">>}},
+    {ok, <<"abcdef">>, R1} = livery_body:read_all(R, 100),
+    ?assert(livery_body:ended(R1)),
+
+    Ref2 = make_ref(),
+    R2 = livery_body:limit(livery_body:new(Ref2), 4),
+    self() ! {livery_body, Ref2, {data_eof, <<"abcde">>}},
+    {error, body_too_large, R3} = livery_body:read(R2, 100),
+    ?assertEqual({error, body_too_large, R3}, livery_body:read(R3, 0)).

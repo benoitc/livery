@@ -9,21 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Livery now uses erlang_h1 0.16.0, h2 0.21.1, quic 3.5.0,
+- Livery now uses erlang_h1 0.16.1, h2 0.21.2, quic 3.5.0,
   webtransport 0.5.17, and hackney 4.15.1.
 - HTTP/1.1: valid requests whose headers fit within
   `max_header_block_size` are no longer rejected with 431 when the body
   or a following pipelined request arrives in the same read. Requests
   rejected for conflicting `Content-Length`, `Transfer-Encoding` on
   HTTP/1.0, or forbidden trailer fields now receive `400 Bad Request`
-  before closing.
+  before closing. TCP listeners now read up to 64 KiB per socket read
+  instead of about 9 KiB (cutting wakeups on large streaming uploads),
+  and `livery_h1` accepts `buffer` to override the read buffer size on
+  TCP or TLS.
 - HTTP/2: listeners enable `TCP_NODELAY` by default and batch outbound
   responses and flow-control updates. Dynamic HPACK header table size
   changes requested by proxies or CDNs are signaled on the next header
   block (RFC 7541 sections 4.2 and 6.3), cancelling a stream with
-  in-flight frames no longer triggers `ENHANCE_YOUR_CALM`, and duplicate
+  in-flight frames no longer triggers `ENHANCE_YOUR_CALM`, duplicate
   `Host` headers or non-digit `Content-Length` values are rejected
-  (RFC 9110 sections 5.2, 7.2 and 8.6; RFC 9113 section 8.3.1).
+  (RFC 9110 sections 5.2, 7.2 and 8.6; RFC 9113 section 8.3.1), and
+  connections closing after a `GOAWAY` connection error stop right away
+  when the peer has already closed its socket instead of waiting five
+  seconds on TLS.
 - HTTP/3 and WebTransport: listeners limit stateless resets per second
   (RFC 9000 section 10.3.3), accept each `NEW_TOKEN` once (RFC 9000
   section 8.1.4), bound certificate chains to 32 certificates, recover

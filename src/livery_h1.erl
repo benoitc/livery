@@ -45,6 +45,7 @@ content-length write via `send_full/5` -> `h1:respond/5`.
     verify,
     ssl_opts,
     acceptors,
+    buffer,
     handshake_timeout
 ]).
 
@@ -111,6 +112,11 @@ content-length write via `send_full/5` -> `h1:respond/5`.
     verify => verify_none | verify_peer,
     ssl_opts => [ssl:tls_server_option()],
     acceptors => pos_integer(),
+    %% User-space read buffer size in bytes for accepted sockets (forwarded
+    %% to `h1'). TCP listeners default to 64 KiB; TLS listeners keep OTP's
+    %% default unless set explicitly, because a larger buffer increases memory
+    %% held per stalled upload.
+    buffer => pos_integer(),
     %% Authoritative request-body ceiling: a body past it yields a graceful
     %% 413, `infinity' disables it, default 16 MiB. This drives h1's parser
     %% cap too (h1's own 8 MiB default is disabled in its favour), so a value

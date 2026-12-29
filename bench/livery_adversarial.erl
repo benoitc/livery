@@ -1210,8 +1210,9 @@ local_sample_stop(
             {erlang:memory(total), erlang:memory(binary), erlang:system_info(process_count), 0}
         end,
     _ = livery_drain:await(#{timeout => DrainTimeout, poll_interval => 20}),
-    %% Wait briefly for closed connection processes to finish tearing down.
-    timer:sleep(150),
+    %% Wait for closed TCP/TLS connection processes (e.g. OTP ssl
+    %% tls_connection/tls_sender teardown) to settle before measuring leaks.
+    wait_procs_settle(BaseProcs + 20, 1000),
     gc_sweep(),
     PostProcs = erlang:system_info(process_count),
     InFlight = livery_drain:in_flight(),
@@ -1289,6 +1290,19 @@ gc_sweep() ->
         erlang:processes()
     ),
     ok.
+
+wait_procs_settle(Target, RemMs) when RemMs =< 0 ->
+    _ = Target,
+    ok;
+wait_procs_settle(Target, RemMs) ->
+    case erlang:system_info(process_count) =< Target of
+        true ->
+            ok;
+        false ->
+            Step = min(50, RemMs),
+            timer:sleep(Step),
+            wait_procs_settle(Target, RemMs - Step)
+    end.
 
 %%====================================================================
 %% Good-client steady load driver
@@ -2161,7 +2175,7 @@ malformed_h1_loop(Host, Port, Payload, DeadlineMs, Acc) ->
                                     AccS
                             end
                         after
-                            _ = gen_tcp:close(Sock)
+                            close_no_timewait(gen_tcp, Sock)
                         end,
                     malformed_h1_loop(Host, Port, Payload, DeadlineMs, Acc1);
                 {error, _} ->
@@ -2205,7 +2219,7 @@ malformed_h2_loop(Kind, Target, DeadlineMs, Acc) ->
                         catch
                             _:_ -> Acc#{closed := maps:get(closed, Acc) + 1}
                         after
-                            raw_close(Trans, Sock)
+                            close_no_timewait(Trans, Sock)
                         end,
                     malformed_h2_loop(Kind, Target, DeadlineMs, Acc1);
                 {error, _} ->
@@ -2388,6 +2402,10 @@ conn_churn_loop(Target, DeadlineMs, Acc) ->
                             {ok, 200, _} -> Acc#{churn_ok := maps:get(churn_ok, Acc) + 1};
                             _ -> Acc#{churn_err := maps:get(churn_err, Acc) + 1}
                         end,
+                    %% Pace tight connect/close churn so loopback runs do not
+                    %% exhaust macOS's 16k ephemeral TIME_WAIT pool before the
+                    %% following scenario starts.
+                    timer:sleep(2),
                     conn_churn_loop(Target, DeadlineMs, Acc1);
                 {error, _} ->
                     timer:sleep(5),
@@ -2644,6 +2662,16 @@ raw_close(gen_tcp, Sock) ->
     _ = gen_tcp:close(Sock),
     ok;
 raw_close(ssl, Sock) ->
+    _ = ssl:close(Sock),
+    ok.
+
+%% Release client-side ephemeral ports immediately on high-churn hostile
+%% teardown so loopback suites do not exhaust macOS's 16k TIME_WAIT pool.
+close_no_timewait(gen_tcp, Sock) ->
+    _ = inet:setopts(Sock, [{linger, {true, 0}}]),
+    _ = gen_tcp:close(Sock),
+    ok;
+close_no_timewait(ssl, Sock) ->
     _ = ssl:close(Sock),
     ok.
 

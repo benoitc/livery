@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-29
+
+A bug-fix release for the outbound client: requests without a body whose
+response is streamed now declare `Content-Length: 0` instead of sending
+an empty chunked body.
+
 ### Fixed
 
 - Streaming the response of a request without a body could lose the end

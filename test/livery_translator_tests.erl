@@ -257,3 +257,147 @@ on_abandoned_skipped_after_release_test() ->
         abandoned -> error(on_abandoned_ran)
     after 200 -> ok
     end.
+
+%% Selective `stream_id' mode (used when `livery_translator' runs inline
+%% inside `h1_server') forwards only this stream's data, trailers, and
+%% reset events, leaving connection-wide signals (`closed', `upgraded',
+%% pipelined `request', linked `EXIT') untouched in the mailbox.
+stream_id_mode_leaves_conn_signals_untouched_test() ->
+    Conn = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    Test = self(),
+    BodyRef = make_ref(),
+    DiscRef = make_ref(),
+    StreamId = 7,
+    Wire = #{
+        tag => h1,
+        key => Conn,
+        stream_id => StreamId,
+        conn => Conn,
+        on_abandoned => none
+    },
+    InlineProc = spawn(fun() ->
+        Worker = spawn(fun() ->
+            Test ! {worker_msgs, body_msgs(#{body => BodyRef})}
+        end),
+        self() ! {h1, Conn, {data, StreamId, <<"hi">>, true}},
+        self() ! {h1, Conn, {request, 8, <<"GET">>, <<"/next">>, []}},
+        self() ! {h1, Conn, {upgraded, StreamId, websocket, sock, <<>>}},
+        self() ! {h1, Conn, {closed, peer_closed}},
+        ok = livery_translator:translate(Worker, #{
+            body_ref => BodyRef,
+            disc_ref => DiscRef,
+            max_body => infinity,
+            wire => Wire
+        }),
+        Leftover = drain_all(),
+        {monitors, Mons} = process_info(self(), monitors),
+        Test ! {inline_done, Leftover, Mons}
+    end),
+    ?assert(is_pid(InlineProc)),
+    receive
+        {worker_msgs, Msgs} ->
+            ?assertEqual([{data, <<"hi">>}, eof], Msgs)
+    after 1000 -> error(no_worker_msgs)
+    end,
+    receive
+        {inline_done, Leftover, Mons} ->
+            ?assertEqual(
+                [
+                    {h1, Conn, {request, 8, <<"GET">>, <<"/next">>, []}},
+                    {h1, Conn, {upgraded, StreamId, websocket, sock, <<>>}},
+                    {h1, Conn, {closed, peer_closed}}
+                ],
+                Leftover
+            ),
+            ?assertEqual([], Mons)
+    after 1000 -> error(inline_never_finished)
+    end,
+    Conn ! stop.
+
+%% Sequential requests running inline in one long-lived connection
+%% process must not leak connection monitors across requests.
+stream_id_mode_demonitors_conn_across_requests_test() ->
+    Conn = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    Test = self(),
+    _ = spawn(fun() ->
+        lists:foreach(
+            fun(Id) ->
+                BodyRef = make_ref(),
+                DiscRef = make_ref(),
+                Worker = spawn(fun() -> ok end),
+                ok = livery_translator:translate(Worker, #{
+                    body_ref => BodyRef,
+                    disc_ref => DiscRef,
+                    max_body => infinity,
+                    wire => #{
+                        tag => h1,
+                        key => Conn,
+                        stream_id => Id,
+                        conn => Conn,
+                        on_abandoned => none
+                    }
+                })
+            end,
+            lists:seq(1, 10)
+        ),
+        {monitors, Mons} = process_info(self(), monitors),
+        Test ! {monitors, Mons}
+    end),
+    receive
+        {monitors, Mons} -> ?assertEqual([], Mons)
+    after 1000 -> error(no_monitors_reply)
+    end,
+    Conn ! stop.
+
+%% Selective `stream_id' mode handles trailers and stream resets cleanly.
+stream_id_mode_trailers_and_reset_test() ->
+    Conn = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    BodyRef = make_ref(),
+    DiscRef = make_ref(),
+    Pid = spawn(fun() ->
+        livery_translator:translate(self_worker(), #{
+            body_ref => BodyRef,
+            disc_ref => DiscRef,
+            max_body => infinity,
+            wire => #{
+                tag => h2,
+                key => Conn,
+                stream_id => 3,
+                conn => Conn,
+                on_abandoned => none
+            }
+        })
+    end),
+    Pid ! {set_worker, self()},
+    Pid ! {h2, Conn, {trailers, 3, [{<<"x-t">>, <<"1">>}]}},
+    Pid ! {h2, Conn, {stream_reset, 3, cancel}},
+    ?assertEqual(
+        [{trailers, [{<<"x-t">>, <<"1">>}]}, {reset, cancel}],
+        body_msgs(#{body => BodyRef})
+    ),
+    ?assertEqual([cancel], disconnects(#{disc => DiscRef})),
+    Conn ! stop.
+
+self_worker() ->
+    receive
+        {set_worker, W} -> W
+    after 1000 -> error(no_worker)
+    end.
+
+drain_all() ->
+    receive
+        Msg -> [Msg | drain_all()]
+    after 0 -> []
+    end.

@@ -38,17 +38,18 @@ client                  adapter                 worker              handler
 ## Steps in detail
 
 1. The wire library decodes a request and calls the adapter's inbound
-   callback, in a process of its own for that request, with the method,
-   path, headers, and a stream handle.
+   callback (inline in the connection loop on HTTP/1.1, and in a
+   per-stream process on HTTP/2 and HTTP/3) with the method, path,
+   headers, and a stream handle.
 2. The adapter builds an initial request value and calls
    `livery_translator:serve/2`, which calls
    `livery_req_sup:start_request/1` with the adapter, stream, request,
-   middleware stack, and handler. The process the wire library gave this
-   request then becomes its translator: it passes the body on to the
-   worker until the worker exits.
+   middleware stack, and handler. That calling process then acts as the
+   request's translator, passing the body on to the worker until the
+   worker exits.
 3. `start_request/1` admits the request against the concurrency cap and,
    if there is room, spawns a `livery_req_proc` worker directly with
-   `proc_lib:spawn` (not a supervised child; see the note below). The
+   `proc_lib:spawn_opt` (not a supervised child; see the note below). The
    worker receives the body, chunk by chunk, as `{livery_body, Ref, _}`
    messages.
 4. The worker runs `livery:dispatch/3`: the middleware stack, then the
@@ -111,9 +112,9 @@ next write. Either one tells you to stop and clean up.
 ## Graceful shutdown
 
 `livery_req_sup` keeps a lock-free count of in-flight requests in a
-`counters` array: it adds one when a worker is admitted and takes one
-off when the worker exits (it monitors each one, so even a killed worker
-is accounted for). `livery_drain:in_flight/0` reads that count.
+`counters` array: it adds one when a worker is admitted and a
+per-scheduler monitor shard takes one off when the worker exits (even
+when a worker is killed). `livery_drain:in_flight/0` reads that count.
 
 Draining uses it: stop the listeners from accepting new connections, wait
 for the in-flight count to reach zero within a time limit, then stop

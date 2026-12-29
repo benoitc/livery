@@ -554,11 +554,13 @@ serve_request(Conn, StreamId, Method, Path, Headers, ConnInfo, Ctx) ->
             stream_id => StreamId,
             conn => Conn,
             %% The server runs with `flow_control => manual': h1 stops reading
-            %% the socket once its window is full, and resumes as the
-            %% handler reads.
+            %% the socket once its 64 KiB window is full, and resumes as the
+            %% handler reads. Batch credit to half the window (32 KiB) so
+            %% large uploads do not pay a sync consume call per socket read.
             credit => fun(Bytes) ->
                 closed_guard(fun() -> h1:consume(Conn, StreamId, Bytes) end)
             end,
+            credit_threshold => 32768,
             %% Nothing to tell the client: h1's early-response drain reads
             %% and discards the rest of the body before closing, so the
             %% client reads the response instead of a reset.

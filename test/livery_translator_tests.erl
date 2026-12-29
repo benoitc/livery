@@ -216,6 +216,53 @@ demand_becomes_credit_while_accepting_test() ->
         end
     ).
 
+%% With `credit_threshold' set, small demand notices accumulate until
+%% reaching the threshold before flushing a single credit call.
+demand_batches_credit_until_threshold_test() ->
+    Self = self(),
+    Conn = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    BodyRef = make_ref(),
+    DiscRef = make_ref(),
+    Pid = spawn(fun() ->
+        livery_translator:translate(self_worker(), #{
+            body_ref => BodyRef,
+            disc_ref => DiscRef,
+            max_body => infinity,
+            wire => #{
+                tag => h1,
+                key => Conn,
+                stream_id => 1,
+                conn => Conn,
+                credit => fun(N) -> Self ! {credit, N} end,
+                credit_threshold => 10,
+                on_abandoned => none
+            }
+        })
+    end),
+    Pid ! {set_worker, self()},
+    Pid ! {livery_body_demand, BodyRef, 4},
+    Pid ! {livery_body_demand, BodyRef, 5},
+    ?assertEqual(
+        none,
+        receive
+            {credit, _} -> got
+        after 100 -> none
+        end
+    ),
+    Pid ! {livery_body_demand, BodyRef, 3},
+    ?assertEqual(
+        12,
+        receive
+            {credit, N} -> N
+        after 500 -> none
+        end
+    ),
+    Conn ! stop.
+
 %% A body the handler never read to the end: once the worker is done,
 %% the client is told to stop sending it.
 on_abandoned_runs_for_an_unread_body_test() ->

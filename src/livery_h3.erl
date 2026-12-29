@@ -404,11 +404,19 @@ fresh_name() ->
 ) -> map().
 build_h3_opts(Opts, Stack, Handler) ->
     MaxBody = maps:get(max_body, Opts, ?DEFAULT_MAX_BODY),
+    QuicOpts = quic_opts(Opts),
+    StreamWin = maps:get(initial_max_stream_data_bidi_remote, QuicOpts, 524288),
     Base = #{
         cert => maps:get(cert, Opts),
         key => maps:get(key, Opts),
-        quic_opts => quic_opts(Opts),
-        handler => make_handler_fun(Stack, Handler, MaxBody, maps:get(config, Opts, undefined))
+        quic_opts => QuicOpts,
+        handler => make_handler_fun(
+            Stack,
+            Handler,
+            MaxBody,
+            maps:get(config, Opts, undefined),
+            min(32768, StreamWin div 2)
+        )
     },
     copy_keys(
         [
@@ -473,7 +481,8 @@ copy_keys([K | Rest], Src, Dst) ->
     livery_middleware:stack(),
     livery_middleware:handler(),
     non_neg_integer() | infinity,
-    term()
+    term(),
+    non_neg_integer()
 ) ->
     fun(
         (
@@ -484,9 +493,15 @@ copy_keys([K | Rest], Src, Dst) ->
             [{binary(), binary()}]
         ) -> ok
     ).
-make_handler_fun(Stack, Handler, MaxBody, Config) ->
+make_handler_fun(Stack, Handler, MaxBody, Config, CreditThreshold) ->
     Compiled = livery_middleware:compile(Stack, Handler),
-    Ctx = #{stack => [], handler => Compiled, max_body => MaxBody, config => Config},
+    Ctx = #{
+        stack => [],
+        handler => Compiled,
+        max_body => MaxBody,
+        config => Config,
+        credit_threshold => CreditThreshold
+    },
     fun(Conn, StreamId, Method, Path, Headers) ->
         serve_request(Conn, StreamId, Method, Path, Headers, Ctx)
     end.
@@ -499,6 +514,7 @@ make_handler_fun(Stack, Handler, MaxBody, Config) ->
     pid(), non_neg_integer(), binary(), binary(), [{binary(), binary()}], map()
 ) -> ok.
 serve_request(Conn, StreamId, Method, Path, Headers, Ctx) ->
+    #{credit_threshold := CreditThreshold} = Ctx,
     {RawPath, RawQuery} = livery_translator:split_query(
         livery_translator:request_target(Method, Path, Headers)
     ),
@@ -522,10 +538,12 @@ serve_request(Conn, StreamId, Method, Path, Headers, Ctx) ->
                     stream_id => StreamId,
                     conn => Conn,
                     %% Flow control: credit is granted only as the handler
-                    %% reads, so a slow handler holds the client back.
+                    %% reads, batched up to 32 KiB (or half the stream window
+                    %% when smaller) to reduce sync consume calls.
                     credit => fun(Bytes) ->
                         closed_guard(fun() -> quic_h3:consume(Conn, StreamId, Bytes) end)
                     end,
+                    credit_threshold => CreditThreshold,
                     %% The response is out; STOP_SENDING tells the client to
                     %% stop sending the rest (RFC 9114 Section 4.1.1). The
                     %% client answers with RESET_STREAM, which makes quic_h3

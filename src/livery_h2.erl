@@ -35,7 +35,12 @@ in `capabilities/1`.
 %% Per-connection options: exactly the set h2 selects into its connection
 %% opts, so the listener and the serve-an-accepted-socket path forward the
 %% same ones.
--define(CONN_KEYS, [settings, enable_connect_protocol]).
+-define(CONN_KEYS, [settings, enable_connect_protocol, connection_window_size]).
+
+%% Default H2 connection-level receive window (1 MiB, shared across
+%% concurrent streams on one connection; individual streams remain
+%% bounded to their 64 KiB manual window).
+-define(DEFAULT_CONN_WINDOW, 1048576).
 
 -compile({inline, [closed_guard/1, to_bin/1]}).
 
@@ -78,6 +83,8 @@ in `capabilities/1`.
     verify => verify_none | verify_peer,
     ssl_opts => [ssl:tls_server_option()],
     acceptors => pos_integer(),
+    settings => map(),
+    connection_window_size => 65535..2147483647,
     enable_connect_protocol => boolean(),
     max_body => non_neg_integer() | infinity,
     %% Shared service config, readable in handlers via livery_req:config/1.
@@ -357,12 +364,20 @@ serve_opts(Opts, Alpn) ->
 ) -> map().
 conn_base(Opts, Stack, Handler, Transport, Alpn) ->
     MaxBody = maps:get(max_body, Opts, ?DEFAULT_MAX_BODY),
+    StreamWin = maps:get(initial_window_size, maps:get(settings, Opts, #{}), 65535),
     #{
         %% Start every accepted stream in manual flow control from byte 0,
         %% closing the race window before set_stream_handler/4 runs.
         flow_control => manual,
+        connection_window_size => ?DEFAULT_CONN_WINDOW,
         handler => make_handler_fun(
-            Stack, Handler, MaxBody, maps:get(config, Opts, undefined), Transport, Alpn
+            Stack,
+            Handler,
+            MaxBody,
+            maps:get(config, Opts, undefined),
+            Transport,
+            Alpn,
+            StreamWin div 2
         )
     }.
 
@@ -381,7 +396,8 @@ copy_keys([K | Rest], Src, Dst) ->
     non_neg_integer() | infinity,
     term(),
     tcp | ssl,
-    binary() | undefined
+    binary() | undefined,
+    non_neg_integer()
 ) ->
     fun(
         (
@@ -393,7 +409,7 @@ copy_keys([K | Rest], Src, Dst) ->
             h2:conn_info()
         ) -> ok
     ).
-make_handler_fun(Stack, Handler, MaxBody, Config, Transport, Alpn) ->
+make_handler_fun(Stack, Handler, MaxBody, Config, Transport, Alpn, CreditThreshold) ->
     Compiled = livery_middleware:compile(Stack, Handler),
     Ctx = #{
         stack => [],
@@ -401,7 +417,8 @@ make_handler_fun(Stack, Handler, MaxBody, Config, Transport, Alpn) ->
         max_body => MaxBody,
         config => Config,
         transport => Transport,
-        alpn => Alpn
+        alpn => Alpn,
+        credit_threshold => CreditThreshold
     },
     fun(Conn, StreamId, Method, Path, Headers, ConnInfo) ->
         serve_request(Conn, StreamId, Method, Path, Headers, ConnInfo, Ctx)
@@ -421,7 +438,7 @@ make_handler_fun(Stack, Handler, MaxBody, Config, Transport, Alpn) ->
     map()
 ) -> ok.
 serve_request(Conn, StreamId, Method, Path, Headers, ConnInfo, Ctx) ->
-    #{transport := Transport, alpn := Alpn} = Ctx,
+    #{transport := Transport, alpn := Alpn, credit_threshold := CreditThreshold} = Ctx,
     {RawPath, RawQuery} = livery_translator:split_query(
         livery_translator:request_target(Method, Path, Headers)
     ),
@@ -441,10 +458,12 @@ serve_request(Conn, StreamId, Method, Path, Headers, ConnInfo, Ctx) ->
                     stream_id => StreamId,
                     conn => Conn,
                     %% Flow control: the window opens only as the handler
-                    %% reads, so a slow handler holds the client back.
+                    %% reads, batched to half the stream window to halve
+                    %% WINDOW_UPDATE frames and sync consume calls.
                     credit => fun(Bytes) ->
                         closed_guard(fun() -> h2:consume(Conn, StreamId, Bytes) end)
                     end,
+                    credit_threshold => CreditThreshold,
                     %% The response is out; RST_STREAM(NO_ERROR) tells the
                     %% client to stop sending the rest (RFC 9113 Section 8.1).
                     on_abandoned => fun() -> h2:cancel(Conn, StreamId, no_error) end

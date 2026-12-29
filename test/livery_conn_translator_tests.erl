@@ -1,0 +1,353 @@
+-module(livery_conn_translator_tests).
+
+-include_lib("eunit/include/eunit.hrl").
+-include("livery.hrl").
+
+%% Minimal in-memory adapter for driving livery_conn_translator without
+%% sockets or wire libraries.
+-export([send_headers/4, send_data/3, send_trailers/2, reset/2, peer_info/1, capabilities/1]).
+
+-define(TAG, wire_mux).
+
+send_headers({Test, RunRef, StreamId}, Status, Headers, Opts) ->
+    Test ! {sent_headers, RunRef, StreamId, Status, Headers, Opts},
+    ok.
+
+send_data({Test, RunRef, StreamId}, Data, Opts) ->
+    Test ! {sent_data, RunRef, StreamId, iolist_to_binary(Data), Opts},
+    ok.
+
+send_trailers({Test, RunRef, StreamId}, Trailers) ->
+    Test ! {sent_trailers, RunRef, StreamId, Trailers},
+    ok.
+
+reset({Test, RunRef, StreamId}, Reason) ->
+    Test ! {sent_reset, RunRef, StreamId, Reason},
+    ok.
+
+peer_info(_) ->
+    #{peer => undefined, tls => undefined, alpn => undefined}.
+
+capabilities(_) ->
+    #{
+        trailers => true,
+        extended_connect => false,
+        datagrams => false,
+        capsules => false,
+        informational => false
+    }.
+
+%%====================================================================
+%% Fixture
+%%====================================================================
+
+conn_translator_test_() ->
+    {foreach,
+        fun() ->
+            {ok, Pid} = livery_req_sup:start_link(),
+            Pid
+        end,
+        fun(Pid) -> stop_sup(Pid) end, [
+            fun multiplexed_streams_interleaved_bodies/0,
+            fun request_end_stream_skips_body_messages/0,
+            fun max_body_isolated_per_stream/0,
+            fun credit_batched_per_stream/0,
+            fun abandoned_runs_unless_released/0,
+            fun disconnect_fans_out_on_connection_close_and_stream_reset/0,
+            fun goaway_callback_and_trailers/0,
+            fun overload_answers_503_and_stops_client/0
+        ]}.
+
+stop_sup(Pid) ->
+    unlink(Pid),
+    Ref = monitor(process, Pid),
+    exit(Pid, shutdown),
+    receive
+        {'DOWN', Ref, process, Pid, _} -> ok
+    after 1000 -> ok
+    end.
+
+%%====================================================================
+%% Helpers
+%%====================================================================
+
+start_conn(Handler) ->
+    start_conn(Handler, #{}).
+
+start_conn(Handler, Extra) ->
+    Test = self(),
+    RunRef = make_ref(),
+    Conn = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    BuildReq = fun(StreamId, Method, Path, Headers) ->
+        {RawPath, RawQuery} = livery_translator:split_query(Path),
+        Stream = {Test, RunRef, StreamId},
+        Req = #livery_req{
+            protocol = h2,
+            method = Method,
+            scheme = <<"https">>,
+            authority = <<"example.test">>,
+            path = RawPath,
+            headers = Headers,
+            adapter = ?MODULE,
+            stream = Stream,
+            engine_pid = Conn
+        },
+        {Req, Stream, RawQuery}
+    end,
+    BaseOpts = #{
+        tag => ?TAG,
+        conn => Conn,
+        adapter => ?MODULE,
+        stack => [],
+        handler => Handler,
+        max_body => infinity,
+        config => undefined,
+        credit_threshold => 0,
+        build_request => BuildReq,
+        credit => none,
+        on_abandoned => none,
+        on_goaway => none
+    },
+    Opts = maps:merge(BaseOpts, Extra),
+    {Pid, MRef} = spawn_monitor(fun() -> livery_conn_translator:run(Opts) end),
+    #{pid => Pid, mref => MRef, conn => Conn, run_ref => RunRef}.
+
+wire(#{pid := Pid, conn := Conn}, Event) ->
+    Pid ! {?TAG, Conn, Event}.
+
+close_and_wait(#{conn := Conn, mref := MRef, pid := Pid}) ->
+    Conn ! stop,
+    receive
+        {'DOWN', MRef, process, Pid, normal} -> ok
+    after 2000 -> error(conn_translator_did_not_exit)
+    end.
+
+%%====================================================================
+%% Cases
+%%====================================================================
+
+multiplexed_streams_interleaved_bodies() ->
+    Handler = fun(Req) ->
+        {stream, Reader} = livery_req:body(Req),
+        {ok, Body, _} = livery_body:read_all(Reader, 2000),
+        livery_resp:text(200, [livery_req:path(Req), <<":">>, Body])
+    end,
+    C = start_conn(Handler),
+    wire(C, {request, 1, <<"POST">>, <<"/a?k=1">>, []}),
+    wire(C, {request, 3, <<"POST">>, <<"/b">>, []}),
+    wire(C, {data, 1, <<"one-">>, false}),
+    wire(C, {data, 3, <<"two">>, true}),
+    wire(C, {data, 1, <<"end">>, true}),
+    ?assertEqual(<<"/b:two">>, recv_body(C, 3)),
+    ?assertEqual(<<"/a:one-end">>, recv_body(C, 1)),
+    close_and_wait(C).
+
+request_end_stream_skips_body_messages() ->
+    Test = self(),
+    Handler = fun(Req) ->
+        {stream, Reader} = livery_req:body(Req),
+        Test ! {ended_before_read, livery_body:ended(Reader)},
+        {done, _} = livery_body:read(Reader, 0),
+        livery_resp:text(200, <<"ok">>)
+    end,
+    C = start_conn(Handler),
+    wire(C, {request, 1, <<"GET">>, <<"/hello">>, [], true}),
+    ?assertEqual(
+        true,
+        receive
+            {ended_before_read, B} -> B
+        after 1000 -> timeout
+        end
+    ),
+    ?assertEqual(<<"ok">>, recv_body(C, 1)),
+    close_and_wait(C).
+
+max_body_isolated_per_stream() ->
+    Handler = fun(Req) ->
+        {stream, Reader} = livery_req:body(Req),
+        case livery_body:read_all(Reader, 2000) of
+            {ok, Body, _} -> livery_resp:text(200, Body);
+            {error, body_too_large, _} -> livery_resp:text(413, <<"too big">>)
+        end
+    end,
+    C = start_conn(Handler, #{max_body => 4}),
+    wire(C, {request, 1, <<"POST">>, <<"/big">>, []}),
+    wire(C, {request, 3, <<"POST">>, <<"/ok">>, []}),
+    wire(C, {data, 1, <<"12345">>, true}),
+    wire(C, {data, 3, <<"1234">>, true}),
+    ?assertEqual(413, recv_status(C, 1)),
+    ?assertEqual(200, recv_status(C, 3)),
+    ?assertEqual(<<"1234">>, recv_body(C, 3)),
+    close_and_wait(C).
+
+credit_batched_per_stream() ->
+    Test = self(),
+    Handler = fun(Req) ->
+        {stream, Reader} = livery_req:body(Req),
+        {ok, _, _} = livery_body:read_all(Reader, 2000),
+        livery_resp:text(200, <<"ok">>)
+    end,
+    C = start_conn(Handler, #{
+        credit_threshold => 8,
+        credit => fun(StreamId, N) -> Test ! {credit, StreamId, N} end
+    }),
+    wire(C, {request, 1, <<"POST">>, <<"/s1">>, []}),
+    wire(C, {data, 1, <<"1234">>, false}),
+    wire(C, {data, 1, <<"5678">>, false}),
+    ?assertEqual(
+        {credit, 1, 8},
+        receive
+            {credit, _, _} = M -> M
+        after 1000 -> none
+        end
+    ),
+    wire(C, {data, 1, <<"9">>, true}),
+    ?assertEqual(<<"ok">>, recv_body(C, 1)),
+    close_and_wait(C).
+
+abandoned_runs_unless_released() ->
+    Test = self(),
+    Handler = fun(Req) ->
+        case livery_req:path(Req) of
+            <<"/release">> ->
+                ok = livery_translator:release(Req),
+                livery_resp:text(200, <<"ok">>);
+            <<"/ignore">> ->
+                livery_resp:text(200, <<"ok">>)
+        end
+    end,
+    C = start_conn(Handler, #{
+        on_abandoned => fun(StreamId) -> Test ! {abandoned, StreamId} end
+    }),
+    wire(C, {request, 1, <<"POST">>, <<"/ignore">>, []}),
+    wire(C, {request, 3, <<"POST">>, <<"/release">>, []}),
+    ?assertEqual(<<"ok">>, recv_body(C, 1)),
+    ?assertEqual(<<"ok">>, recv_body(C, 3)),
+    ?assertEqual(
+        {abandoned, 1},
+        receive
+            {abandoned, _} = M -> M
+        after 1000 -> none
+        end
+    ),
+    ?assertEqual(
+        none,
+        receive
+            {abandoned, 3} -> got
+        after 150 -> none
+        end
+    ),
+    close_and_wait(C).
+
+disconnect_fans_out_on_connection_close_and_stream_reset() ->
+    Test = self(),
+    Handler = fun(Req) ->
+        Path = livery_req:path(Req),
+        ok = livery_req:on_disconnect(Req, fun() -> Test ! {disc_cb, Path} end),
+        Test ! {ready, Path},
+        Tag = livery_req:disconnect_tag(),
+        receive
+            {Tag, _, Reason} -> Test ! {disc_msg, Path, Reason}
+        after 2000 -> Test ! {disc_timeout, Path}
+        end,
+        livery_resp:text(200, <<"done">>)
+    end,
+    C = start_conn(Handler),
+    wire(C, {request, 1, <<"GET">>, <<"/reset-me">>, [], true}),
+    wire(C, {request, 3, <<"GET">>, <<"/close-me">>, [], true}),
+    receive
+        {ready, <<"/reset-me">>} -> ok
+    after 1000 -> error(not_ready_1)
+    end,
+    receive
+        {ready, <<"/close-me">>} -> ok
+    after 1000 -> error(not_ready_3)
+    end,
+    wire(C, {stream_reset, 1, cancel}),
+    receive
+        {disc_msg, <<"/reset-me">>, cancel} -> ok
+    after 1000 -> error(no_reset_msg)
+    end,
+    receive
+        {disc_cb, <<"/reset-me">>} -> ok
+    after 1000 -> error(no_reset_cb)
+    end,
+    close_and_wait(C),
+    receive
+        {disc_msg, <<"/close-me">>, {connection_closed, _}} -> ok
+    after 1000 -> error(no_close_msg)
+    end,
+    receive
+        {disc_cb, <<"/close-me">>} -> ok
+    after 1000 -> error(no_close_cb)
+    end.
+
+goaway_callback_and_trailers() ->
+    Test = self(),
+    Handler = fun(Req) ->
+        {stream, Reader} = livery_req:body(Req),
+        {ok, Body, R1} = livery_body:read_all(Reader, 2000),
+        Test ! {got_trailers, livery_body:trailers(R1)},
+        livery_resp:text(200, Body)
+    end,
+    C = start_conn(Handler, #{on_goaway => fun() -> Test ! goaway_called end}),
+    wire(C, {goaway, 0, no_error}),
+    receive
+        goaway_called -> ok
+    after 1000 -> error(no_goaway)
+    end,
+    wire(C, {request, 1, <<"POST">>, <<"/t">>, []}),
+    wire(C, {data, 1, <<"abc">>, false}),
+    wire(C, {trailers, 1, [{<<"x-t">>, <<"1">>}]}),
+    ?assertEqual(<<"abc">>, recv_body(C, 1)),
+    receive
+        {got_trailers, [{<<"x-t">>, <<"1">>}]} -> ok
+    after 1000 -> error(no_trailers)
+    end,
+    close_and_wait(C).
+
+overload_answers_503_and_stops_client() ->
+    Test = self(),
+    livery_req_sup:set_max_concurrent_requests(1),
+    Handler = fun(_Req) ->
+        Test ! holding,
+        Tag = livery_req:disconnect_tag(),
+        receive
+            {Tag, _, _} -> livery_resp:text(200, <<"ok">>)
+        after 2000 -> livery_resp:text(500, <<"stuck">>)
+        end
+    end,
+    C = start_conn(Handler, #{
+        on_abandoned => fun(StreamId) -> Test ! {abandoned, StreamId} end
+    }),
+    wire(C, {request, 1, <<"GET">>, <<"/hold">>, [], true}),
+    receive
+        holding -> ok
+    after 1000 -> error(not_holding)
+    end,
+    wire(C, {request, 3, <<"POST">>, <<"/shed">>, [], false}),
+    ?assertEqual(503, recv_status(C, 3)),
+    ?assertEqual(
+        {abandoned, 3},
+        receive
+            {abandoned, _} = M -> M
+        after 1000 -> none
+        end
+    ),
+    close_and_wait(C).
+
+recv_body(#{run_ref := RunRef}, StreamId) ->
+    receive
+        {sent_data, RunRef, StreamId, Bin, _} -> Bin
+    after 2000 -> error({no_body, StreamId})
+    end.
+
+recv_status(#{run_ref := RunRef}, StreamId) ->
+    receive
+        {sent_headers, RunRef, StreamId, Status, _, _} -> Status
+    after 2000 -> error({no_headers, StreamId})
+    end.

@@ -31,6 +31,7 @@ HTTP/2 and HTTP/3 all do this.
     new/0,
     new/1,
     new/2,
+    new_ended/1,
     ref/1,
     source/1,
     ended/1,
@@ -94,6 +95,15 @@ new(Ref) when is_reference(Ref) ->
 -spec new(reference(), pid()) -> reader().
 new(Ref, Source) when is_reference(Ref), is_pid(Source) ->
     #reader{ref = Ref, source = Source}.
+
+-doc """
+Reader for a body that is already complete (for example a request whose
+headers carried `END_STREAM`). Reading returns `{done, Reader}` without
+touching the mailbox.
+""".
+-spec new_ended(reference()) -> reader().
+new_ended(Ref) when is_reference(Ref) ->
+    #reader{ref = Ref, ended = true}.
 
 %%====================================================================
 %% Accessors

@@ -4,6 +4,21 @@ Review of `main` at 96be7aa (after 0.14.1, with #122 and #123 merged; #124
 open), made on 2026-11-21 before the next release. It is the first review
 of Livery; the next one updates this file. Nothing in `src/` was changed.
 
+## Update before 0.18.1
+
+Rechecked on 2026-12-29 on `main` at 4d24501 (#136, streamed empty
+outbound request body framing). Since 0.18.0, only #136 merged:
+`livery_client_hackney` now declares `Content-Length: 0` on streamed
+requests without a body (unless the caller set `Content-Length` or
+`Transfer-Encoding`), listed under Known deviations in `AGENTS.md` and
+documented in the `livery_client_hackney` module doc. Still 99 modules,
+55 guides, and 18 concept and contributor pages.
+
+No new finding. Still open, unchanged: the two items in
+`docs/features.md` and item 2 from the 0.17.2 update.
+
+Recommendation for this release: nothing needs fixing first.
+
 ## Update before 0.18.0
 
 Rechecked on 2026-12-29 on `perf/hot-paths` (wire bumps to erlang_h1

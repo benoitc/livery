@@ -3,23 +3,24 @@
 HTTP/2 adapter on top of the `h2` library.
 
 Starts an `h2` server bound to a Livery middleware stack and
-handler. `h2` runs the handler fun in a process of its own for every
-request. In that process the adapter:
+handler. Each accepted connection runs `livery_conn_translator` inside
+`h2`'s connection owner process (`connection_handler`, with
+`flow_control => manual` and `request_end_stream => true`), which:
 
-1. Builds a `#livery_req{}` from the method, path, and headers
-   delivered by `h2`.
-2. Registers the process as the `h2` stream handler, so the body and
-   trailer events of the stream (and any that arrived earlier) come to
-   it.
-3. Hands over to `livery_translator`, which starts the
-   `livery_req_proc` worker and turns the `{h2, Conn, _}` events into
-   the `{livery_body, Ref, _}` messages the worker reads via
-   `livery_body`, until the worker exits.
+1. Caches the connection's peer address and TLS client-certificate
+   metadata once per connection.
+2. Builds a `#livery_req{}` and spawns one `livery_req_proc` worker for
+   each inbound request (skipping body messages when `END_STREAM` was
+   set on `HEADERS`).
+3. Routes `{h2, Conn, {data | trailers | stream_reset, StreamId, ...}}`
+   into `{livery_body, Ref, _}` messages for each active stream's
+   worker, enforces `max_body`, and batches `h2:consume/3` flow-control
+   credit.
 
 Response emission goes through `livery:emit/3` and lands on the
-adapter callbacks (`send_headers/4`, `send_data/3`,
+adapter callbacks (`send_headers/4`, `send_full/5`, `send_data/3`,
 `send_trailers/2`, `reset/2`), which call into
-`h2:send_response/4`, `h2:send_data/3,4`, and
+`h2:send_response/4`, `h2:respond/5`, `h2:send_data/3,4`, and
 `h2:send_trailers/3`. `extended_connect` is reported as supported
 in `capabilities/1`.
 """.
@@ -366,11 +367,14 @@ conn_base(Opts, Stack, Handler, Transport, Alpn) ->
     MaxBody = maps:get(max_body, Opts, ?DEFAULT_MAX_BODY),
     StreamWin = maps:get(initial_window_size, maps:get(settings, Opts, #{}), 65535),
     #{
-        %% Start every accepted stream in manual flow control from byte 0,
-        %% closing the race window before set_stream_handler/4 runs.
+        %% Start every accepted stream in manual flow control from byte 0;
+        %% `connection_handler' wires `stream_handler => self()' so all
+        %% stream events reach the connection loop in arrival order without
+        %% a per-request `set_stream_handler/4' call.
         flow_control => manual,
+        request_end_stream => true,
         connection_window_size => ?DEFAULT_CONN_WINDOW,
-        handler => make_handler_fun(
+        connection_handler => make_conn_handler(
             Stack,
             Handler,
             MaxBody,
@@ -390,7 +394,7 @@ copy_keys([K | Rest], Src, Dst) ->
         error -> copy_keys(Rest, Src, Dst)
     end.
 
--spec make_handler_fun(
+-spec make_conn_handler(
     livery_middleware:stack(),
     livery_middleware:handler(),
     non_neg_integer() | infinity,
@@ -398,18 +402,8 @@ copy_keys([K | Rest], Src, Dst) ->
     tcp | ssl,
     binary() | undefined,
     non_neg_integer()
-) ->
-    fun(
-        (
-            h2:connection(),
-            h2:stream_id(),
-            binary(),
-            binary(),
-            h2:headers(),
-            h2:conn_info()
-        ) -> ok
-    ).
-make_handler_fun(Stack, Handler, MaxBody, Config, Transport, Alpn, CreditThreshold) ->
+) -> fun((h2:connection(), h2:conn_info()) -> ok).
+make_conn_handler(Stack, Handler, MaxBody, Config, Transport, Alpn, CreditThreshold) ->
     Compiled = livery_middleware:compile(Stack, Handler),
     Ctx = #{
         stack => [],
@@ -420,62 +414,92 @@ make_handler_fun(Stack, Handler, MaxBody, Config, Transport, Alpn, CreditThresho
         alpn => Alpn,
         credit_threshold => CreditThreshold
     },
-    fun(Conn, StreamId, Method, Path, Headers, ConnInfo) ->
-        serve_request(Conn, StreamId, Method, Path, Headers, ConnInfo, Ctx)
+    fun(Conn, ConnInfo) ->
+        serve_connection(Conn, ConnInfo, Ctx)
     end.
 
-%% Runs in the process h2 spawned for the request, which becomes the
-%% request's translator (livery_translator). It registers first: h2 then
-%% replays what already arrived into this mailbox, in order. A stream
-%% that is already gone (the client left) gets no worker.
--spec serve_request(
+%% Runs in the per-connection owner process `h2' spawns for each accepted
+%% connection. Caches peer and TLS client-certificate metadata once per
+%% connection and drives `livery_conn_translator' for all concurrent
+%% streams on this connection.
+-spec serve_connection(h2:connection(), h2:conn_info(), map()) -> ok.
+serve_connection(Conn, ConnInfo, Ctx) ->
+    #{
+        stack := Stack,
+        handler := Handler,
+        max_body := MaxBody,
+        config := Config,
+        transport := Transport,
+        alpn := Alpn,
+        credit_threshold := CreditThreshold
+    } = Ctx,
+    Peer = peer_from_info(maps:get(peer, ConnInfo, {error, closed})),
+    Tls = tls_info(maps:get(peercert, ConnInfo, {error, no_peercert}), Transport),
+    livery_conn_translator:run(#{
+        tag => h2,
+        conn => Conn,
+        adapter => ?MODULE,
+        stack => Stack,
+        handler => Handler,
+        max_body => MaxBody,
+        config => Config,
+        credit_threshold => CreditThreshold,
+        build_request => fun(StreamId, Method, Path, Headers) ->
+            build_conn_request(Conn, StreamId, Method, Path, Headers, Alpn, Peer, Tls)
+        end,
+        %% Flow control: the window opens only as the handler reads, batched
+        %% to half the stream window to halve WINDOW_UPDATE frames and sync
+        %% consume calls.
+        credit => fun(StreamId, Bytes) ->
+            closed_guard(fun() -> h2:consume(Conn, StreamId, Bytes) end)
+        end,
+        %% The response is out; RST_STREAM(NO_ERROR) tells the client to
+        %% stop sending the rest (RFC 9113 Section 8.1).
+        on_abandoned => fun(StreamId) ->
+            closed_guard(fun() -> h2:cancel(Conn, StreamId, no_error) end)
+        end,
+        %% Peer sent GOAWAY: reply with a graceful GOAWAY so in-flight
+        %% streams finish before closing (RFC 9113 Section 6.8).
+        on_goaway => fun() ->
+            closed_guard(fun() -> h2:goaway(Conn) end)
+        end
+    }).
+
+-spec build_conn_request(
     h2:connection(),
     h2:stream_id(),
     binary(),
     binary(),
     h2:headers(),
-    h2:conn_info(),
-    map()
-) -> ok.
-serve_request(Conn, StreamId, Method, Path, Headers, ConnInfo, Ctx) ->
-    #{transport := Transport, alpn := Alpn, credit_threshold := CreditThreshold} = Ctx,
+    binary() | undefined,
+    {inet:ip_address(), inet:port_number()} | undefined,
+    undefined | livery_tls:info()
+) -> {livery_req:req(), stream(), binary()}.
+build_conn_request(Conn, StreamId, Method, Path, Headers, Alpn, Peer, Tls) ->
     {RawPath, RawQuery} = livery_translator:split_query(
         livery_translator:request_target(Method, Path, Headers)
     ),
     Stream = {Conn, StreamId, Alpn},
-    case set_stream_handler(Conn, StreamId, self(), manual) of
-        {error, _} ->
-            ok;
-        _Registered ->
-            Req = build_req(Stream, Method, RawPath, Headers, Transport, ConnInfo),
-            livery_translator:serve(Req, Ctx#{
-                adapter => ?MODULE,
-                stream => Stream,
-                raw_query => RawQuery,
-                wire => #{
-                    tag => h2,
-                    key => Conn,
-                    stream_id => StreamId,
-                    conn => Conn,
-                    %% Flow control: the window opens only as the handler
-                    %% reads, batched to half the stream window to halve
-                    %% WINDOW_UPDATE frames and sync consume calls.
-                    credit => fun(Bytes) ->
-                        closed_guard(fun() -> h2:consume(Conn, StreamId, Bytes) end)
-                    end,
-                    credit_threshold => CreditThreshold,
-                    %% The response is out; RST_STREAM(NO_ERROR) tells the
-                    %% client to stop sending the rest (RFC 9113 Section 8.1).
-                    on_abandoned => fun() -> h2:cancel(Conn, StreamId, no_error) end
-                }
-            })
-    end.
+    {Authority, Scheme, AppHeaders} = split_h2_headers(Headers),
+    %% RFC 9113 section 8.2 enforces lowercase header names on the wire.
+    Req = #livery_req{
+        protocol = h2,
+        method = Method,
+        scheme = Scheme,
+        authority = Authority,
+        path = RawPath,
+        headers = AppHeaders,
+        adapter = ?MODULE,
+        stream = Stream,
+        engine_pid = Conn,
+        peer = Peer,
+        tls = Tls
+    },
+    {Req, Stream, RawQuery}.
 
 %% Register `Pid' as the stream's handler, with `manual' or `auto' flow
-%% control. Like the send callbacks, a connection that is already
-%% shutting down (client gone) exits the gen_statem:call; map it to
-%% `{error, closed}` so the request is dropped quietly instead of
-%% crashing (which would error-log per disconnect).
+%% control. Used when handing off an extended-CONNECT stream to a
+%% WebSocket or WebTransport session.
 set_stream_handler(Conn, StreamId, Pid, Flow) ->
     closed_guard(fun() ->
         h2:set_stream_handler(Conn, StreamId, Pid, #{drain_buffer => false, flow_control => Flow})
@@ -490,31 +514,6 @@ hand_off(Conn, StreamId, #livery_req{notifier_pid = Translator} = Req) ->
     ok = livery_translator:release(Req),
     _ = set_stream_handler(Conn, StreamId, Translator, auto),
     ok.
-
--spec build_req(
-    stream(),
-    binary(),
-    binary(),
-    h2:headers(),
-    tcp | ssl,
-    h2:conn_info()
-) -> livery_req:req().
-build_req({Conn, _StreamId, _Alpn} = Stream, Method, Path, Headers, Transport, ConnInfo) ->
-    {Authority, Scheme, AppHeaders} = split_h2_headers(Headers),
-    %% RFC 9113 section 8.2 enforces lowercase header names on the wire.
-    #livery_req{
-        protocol = h2,
-        method = Method,
-        scheme = Scheme,
-        authority = Authority,
-        path = Path,
-        headers = AppHeaders,
-        adapter = ?MODULE,
-        stream = Stream,
-        engine_pid = Conn,
-        peer = peer_from_info(maps:get(peer, ConnInfo, {error, closed})),
-        tls = tls_info(maps:get(peercert, ConnInfo, {error, no_peercert}), Transport)
-    }.
 
 -spec peer_from_info({ok, {inet:ip_address(), inet:port_number()}} | {error, term()}) ->
     {inet:ip_address(), inet:port_number()} | undefined.

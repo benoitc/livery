@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Updated `h2` to `0.22.0`. `livery_h2` now runs one shared
+  per-connection translator inside `h2`'s connection loop
+  (`connection_handler` and `request_end_stream`), cutting HTTP/2
+  dispatch from two processes and two connection calls per request down
+  to one worker process and one response call while caching peer and
+  TLS client-certificate metadata once per connection.
 - HTTP/3 full responses up to 64 KiB now send headers and body in one
   call (`quic_h3:respond/5`), and `livery_h3` caches the QUIC connection
   and peer address per connection and skips per-request client-certificate

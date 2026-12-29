@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-29
+
+A performance and wire-library release: Livery moves to erlang_h1
+0.16.1, h2 0.21.2, quic 3.5.0, webtransport 0.5.17, and hackney 4.15.1,
+cuts per-request dispatch and middleware overhead across HTTP/1.1,
+HTTP/2, and HTTP/3, speeds up large streaming uploads while keeping
+per-stream flow control bounded, and adds an adversarial benchmark
+harness. Public APIs and behaviour are unchanged.
+
+### Added
+
+- `livery_h1` accepts `buffer` to override the socket read buffer size
+  on TCP or TLS listeners.
+- `livery_h2` accepts `connection_window_size` to tune the HTTP/2
+  connection receive window (default 1 MiB).
+- Adversarial benchmark harness (`bench/adversarial.sh`,
+  `livery_adversarial`) covering slowloris, slow-upload backpressure,
+  oversized-body floods, slow readers, disconnect churn, malformed
+  floods, noisy-neighbor crashes, and overload shedding across HTTP/1.1
+  and HTTP/2, plus Roadrunner, form, gzip, and 1 MiB streaming POST
+  workloads in `bench/compare.sh` and `livery_bench`.
+
 ### Changed
 
 - Livery now uses erlang_h1 0.16.1, h2 0.21.2, quic 3.5.0,

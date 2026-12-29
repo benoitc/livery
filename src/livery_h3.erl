@@ -19,7 +19,8 @@ every request. In that process the adapter, as `livery_h1` and
    `livery_body`, until the worker exits.
 
 Response emission goes through `livery:emit/3` and lands on the
-adapter callbacks, which call into `quic_h3:send_response/4`,
+adapter callbacks, which call into `quic_h3:respond/5` (for full
+responses up to one send piece), `quic_h3:send_response/4`,
 `quic_h3:send_data/3,4`, and `quic_h3:send_trailers/3`.
 """.
 
@@ -43,12 +44,15 @@ adapter callbacks, which call into `quic_h3:send_response/4`,
 %% complete, the rest of the request is not needed".
 -define(H3_NO_ERROR, 16#100).
 
+-compile({inline, [closed_guard/1, to_bin/1]}).
+
 -export([start/1, accept_ws/4, accept_wt/4]).
 
 -export([
     start/3,
     stop/1,
     send_headers/4,
+    send_full/5,
     send_data/3,
     send_trailers/2,
     send_informational/3,
@@ -173,8 +177,74 @@ send_headers({Conn, StreamId} = Stream, Status, Headers, Opts) ->
     livery_adapter:send_result().
 send_data({Conn, StreamId} = Stream, IoData, Opts) ->
     EndStream = maps:get(end_stream, Opts, false),
-    Bin = iolist_to_binary(IoData),
+    Bin = to_bin(IoData),
     with_retry(Stream, fun(Send) -> send_pieces(Conn, StreamId, Bin, EndStream, Send) end).
+
+%% Coalesced full response: HEADERS + DATA in one quic_h3 call when the
+%% body fits in a single send piece (`?SEND_PIECE'). Larger bodies use
+%% the piece-by-piece path so backpressure retries stay bounded to one
+%% piece.
+-spec send_full(
+    stream(),
+    100..599,
+    [{binary(), binary()}],
+    iodata(),
+    livery_adapter:send_opts()
+) ->
+    livery_adapter:send_result().
+send_full(Stream, Status, Headers, IoData, _Opts) ->
+    Bin = to_bin(IoData),
+    send_full_bin(Stream, Status, Headers, Bin).
+
+-spec send_full_bin(stream(), 100..599, [{binary(), binary()}], binary()) ->
+    livery_adapter:send_result().
+send_full_bin({Conn, StreamId} = Stream, Status, Headers, Bin) when byte_size(Bin) =< ?SEND_PIECE ->
+    case closed_guard(fun() -> quic_h3:respond(Conn, StreamId, Status, Headers, Bin) end) of
+        {error, send_queue_full} ->
+            with_retry(Stream, fun(Send) ->
+                retry_respond(Conn, StreamId, Status, Headers, Bin, Send)
+            end);
+        Other ->
+            Other
+    end;
+send_full_bin({Conn, StreamId} = Stream, Status, Headers, Bin) ->
+    with_retry(Stream, fun(Send) ->
+        case Send(fun() -> quic_h3:send_response(Conn, StreamId, Status, Headers) end) of
+            ok -> send_pieces(Conn, StreamId, Bin, true, Send);
+            Other -> Other
+        end
+    end).
+
+%% `quic_h3:respond/5' buffers HEADERS before calling `quic:send_data/4'.
+%% When that write hits `send_queue_full', headers are already pending on
+%% the stream and retrying `send_data/4' flushes them with the body. If
+%% QPACK encoder instructions or a no-content HEAD/204/304 write refused
+%% before headers were committed, `send_data/4' answers
+%% `{error, no_final_response}'; fall back to the two-step path where each
+%% step is idempotent under retry.
+-spec retry_respond(
+    pid(),
+    non_neg_integer(),
+    100..599,
+    [{binary(), binary()}],
+    binary(),
+    fun((fun(() -> R)) -> R)
+) -> R when
+    R :: livery_adapter:send_result().
+retry_respond(Conn, StreamId, Status, Headers, Bin, Send) ->
+    case Send(fun() -> quic_h3:send_data(Conn, StreamId, Bin, true) end) of
+        {error, no_final_response} ->
+            case Send(fun() -> quic_h3:send_response(Conn, StreamId, Status, Headers) end) of
+                ok -> Send(fun() -> quic_h3:send_data(Conn, StreamId, Bin, true) end);
+                Other -> Other
+            end;
+        Other ->
+            Other
+    end.
+
+-spec to_bin(iodata()) -> binary().
+to_bin(Bin) when is_binary(Bin) -> Bin;
+to_bin(Io) -> iolist_to_binary(Io).
 
 -spec send_trailers(stream(), [{binary(), binary()}]) ->
     livery_adapter:send_result().
@@ -330,7 +400,15 @@ hand_off(Conn, StreamId, #livery_req{notifier_pid = Translator} = Req) ->
 %% crashing the caller.
 -spec h3_peer(term()) -> {inet:ip_address(), inet:port_number()} | undefined.
 h3_peer(Conn) ->
-    try quic_connection:peername(quic_h3:get_quic_conn(Conn)) of
+    try
+        quic_peer(quic_h3:get_quic_conn(Conn))
+    catch
+        exit:_ -> undefined
+    end.
+
+-spec quic_peer(pid()) -> {inet:ip_address(), inet:port_number()} | undefined.
+quic_peer(QuicConn) ->
+    try quic_connection:peername(QuicConn) of
         {ok, Peer} -> Peer;
         {error, _} -> undefined
     catch
@@ -406,24 +484,27 @@ build_h3_opts(Opts, Stack, Handler) ->
     MaxBody = maps:get(max_body, Opts, ?DEFAULT_MAX_BODY),
     QuicOpts = quic_opts(Opts),
     StreamWin = maps:get(initial_max_stream_data_bidi_remote, QuicOpts, 524288),
+    BaseCtx = #{
+        stack => [],
+        handler => livery_middleware:compile(Stack, Handler),
+        max_body => MaxBody,
+        config => maps:get(config, Opts, undefined),
+        credit_threshold => min(32768, StreamWin div 2),
+        wants_client_cert => wants_client_cert(Opts, QuicOpts)
+    },
+    UserConnHandler = maps:get(connection_handler, Opts, undefined),
     Base = #{
         cert => maps:get(cert, Opts),
         key => maps:get(key, Opts),
         quic_opts => QuicOpts,
-        handler => make_handler_fun(
-            Stack,
-            Handler,
-            MaxBody,
-            maps:get(config, Opts, undefined),
-            min(32768, StreamWin div 2)
-        )
+        handler => make_handler_fun(BaseCtx),
+        connection_handler => make_connection_handler(BaseCtx, UserConnHandler)
     },
     copy_keys(
         [
             settings,
             stream_type_handler,
             h3_datagram_enabled,
-            connection_handler,
             cacerts,
             %% WebTransport draft-17 needs the client's SETTINGS before the
             %% request is accepted (they pick the draft), the final size of
@@ -440,6 +521,20 @@ build_h3_opts(Opts, Stack, Handler) ->
         Opts,
         Base
     ).
+
+%% True when the listener asks the peer for a TLS client certificate.
+%% Without client auth, `quic:peercert/1' always returns `{error, no_peercert}',
+%% so the hot path can skip the per-request cross-process call.
+-spec wants_client_cert(listen_opts(), map()) -> boolean().
+wants_client_cert(Opts, QuicOpts) ->
+    maps:get(verify, Opts, verify_none) =:= verify_peer orelse
+        maps:get(require_client_cert, QuicOpts, false) orelse
+        verify_requested(maps:get(verify, QuicOpts, false)).
+
+-spec verify_requested(term()) -> boolean().
+verify_requested(true) -> true;
+verify_requested(verify_peer) -> true;
+verify_requested(_) -> false.
 
 %% Build the `quic_opts' map handed to `quic_h3'. Folds the `ip'/`inet6'
 %% bind options into `extra_socket_opts' (an IPv6 `ip' tuple or
@@ -477,13 +572,7 @@ copy_keys([K | Rest], Src, Dst) ->
         error -> copy_keys(Rest, Src, Dst)
     end.
 
--spec make_handler_fun(
-    livery_middleware:stack(),
-    livery_middleware:handler(),
-    non_neg_integer() | infinity,
-    term(),
-    non_neg_integer()
-) ->
+-spec make_handler_fun(map()) ->
     fun(
         (
             pid(),
@@ -493,17 +582,34 @@ copy_keys([K | Rest], Src, Dst) ->
             [{binary(), binary()}]
         ) -> ok
     ).
-make_handler_fun(Stack, Handler, MaxBody, Config, CreditThreshold) ->
-    Compiled = livery_middleware:compile(Stack, Handler),
-    Ctx = #{
-        stack => [],
-        handler => Compiled,
-        max_body => MaxBody,
-        config => Config,
-        credit_threshold => CreditThreshold
-    },
+make_handler_fun(Ctx) ->
     fun(Conn, StreamId, Method, Path, Headers) ->
         serve_request(Conn, StreamId, Method, Path, Headers, Ctx)
+    end.
+
+%% Cache `QuicConn' and the peer address once per accepted QUIC connection
+%% so requests do not issue synchronous `get_quic_conn' and `peername'
+%% calls on every stream. Composes with any caller-supplied
+%% `connection_handler'.
+-spec make_connection_handler(map(), fun((pid()) -> map()) | undefined) ->
+    fun((pid()) -> map()).
+make_connection_handler(BaseCtx, UserConnHandler) ->
+    fun(QuicConn) ->
+        Overrides =
+            case UserConnHandler of
+                undefined -> #{};
+                Fun -> Fun(QuicConn)
+            end,
+        case maps:is_key(handler, Overrides) of
+            true ->
+                Overrides;
+            false ->
+                ConnCtx = BaseCtx#{
+                    quic_conn => QuicConn,
+                    peer => quic_peer(QuicConn)
+                },
+                Overrides#{handler => make_handler_fun(ConnCtx)}
+        end
     end.
 
 %% Runs in the process quic_h3 spawned for the request, which becomes
@@ -520,14 +626,13 @@ serve_request(Conn, StreamId, Method, Path, Headers, Ctx) ->
     ),
     %% Register before anything else: until then quic_h3 grants the
     %% client credit on its own, so the shorter that stretch, the tighter
-    %% the flow control. Building the request asks the connection for the
-    %% peer and TLS details, so it comes after.
+    %% the flow control.
     Registered = set_stream_handler(Conn, StreamId, self(), manual),
     case Registered of
         {error, _} ->
             ok;
         _ ->
-            Req = build_req(Conn, StreamId, Method, RawPath, Headers),
+            Req = build_req(Conn, StreamId, Method, RawPath, Headers, Ctx),
             livery_translator:serve(Req, Ctx#{
                 adapter => ?MODULE,
                 stream => {Conn, StreamId},
@@ -548,21 +653,26 @@ serve_request(Conn, StreamId, Method, Path, Headers, Ctx) ->
                     %% stop sending the rest (RFC 9114 Section 4.1.1). The
                     %% client answers with RESET_STREAM, which makes quic_h3
                     %% drop the stream.
-                    on_abandoned => fun() ->
-                        quic:stop_sending(quic_h3:get_quic_conn(Conn), StreamId, ?H3_NO_ERROR)
-                    end
+                    on_abandoned => fun() -> stop_sending(Conn, StreamId, Ctx) end
                 }
             })
     end.
+
+-spec stop_sending(pid(), non_neg_integer(), map()) -> term().
+stop_sending(_Conn, StreamId, #{quic_conn := QuicConn}) ->
+    quic:stop_sending(QuicConn, StreamId, ?H3_NO_ERROR);
+stop_sending(Conn, StreamId, _Ctx) ->
+    quic:stop_sending(quic_h3:get_quic_conn(Conn), StreamId, ?H3_NO_ERROR).
 
 -spec build_req(
     pid(),
     non_neg_integer(),
     binary(),
     binary(),
-    [{binary(), binary()}]
+    [{binary(), binary()}],
+    map()
 ) -> livery_req:req().
-build_req(Conn, StreamId, Method, Path, Headers) ->
+build_req(Conn, StreamId, Method, Path, Headers, Ctx) ->
     %% RFC 9114 section 4.2 enforces lowercase header names on the wire.
     #livery_req{
         protocol = h3,
@@ -575,10 +685,22 @@ build_req(Conn, StreamId, Method, Path, Headers) ->
         adapter = ?MODULE,
         stream = {Conn, StreamId},
         engine_pid = Conn,
-        peer = h3_peer(Conn),
+        peer = req_peer(Conn, Ctx),
         %% HTTP/3 always runs over TLS, so the map is always there.
-        tls = livery_tls:peer(fun() -> quic:peercert(quic_h3:get_quic_conn(Conn)) end)
+        tls = req_tls(Conn, Ctx)
     }.
+
+-spec req_peer(pid(), map()) -> {inet:ip_address(), inet:port_number()} | undefined.
+req_peer(_Conn, #{peer := Peer}) -> Peer;
+req_peer(Conn, _Ctx) -> h3_peer(Conn).
+
+-spec req_tls(pid(), map()) -> livery_tls:info().
+req_tls(_Conn, #{wants_client_cert := false}) ->
+    #{verified => false};
+req_tls(_Conn, #{quic_conn := QuicConn}) ->
+    livery_tls:peer(fun() -> quic:peercert(QuicConn) end);
+req_tls(Conn, _Ctx) ->
+    livery_tls:peer(fun() -> quic:peercert(quic_h3:get_quic_conn(Conn)) end).
 
 -spec header_value(binary(), [{binary(), binary()}], binary()) -> binary().
 header_value(Name, Headers, Default) ->

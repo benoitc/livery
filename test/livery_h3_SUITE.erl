@@ -46,7 +46,9 @@
     body_too_large_no_disconnect/1,
     oversize_upload_delivers_413/1,
     oversize_open_upload_delivers_413/1,
-    bodyless_get_reads_eof/1
+    bodyless_get_reads_eof/1,
+    large_full_response/1,
+    custom_connection_handler_preserves_peer/1
 ]).
 
 %%====================================================================
@@ -79,7 +81,9 @@ all() ->
         body_too_large_no_disconnect,
         oversize_upload_delivers_413,
         oversize_open_upload_delivers_413,
-        bodyless_get_reads_eof
+        bodyless_get_reads_eof,
+        large_full_response,
+        custom_connection_handler_preserves_peer
     ].
 
 init_per_suite(Config) ->
@@ -375,6 +379,24 @@ bodyless_get_reads_eof(Config) ->
     ?assertEqual(200, Status),
     ?assertEqual(<<"eof">>, Body).
 
+%% A full response larger than a single H3 send piece (64 KiB) goes
+%% through send_full/5's multi-piece path and arrives intact.
+large_full_response(Config) ->
+    {Status, _, Body, _} = get(Config, <<"/">>),
+    ?assertEqual(200, Status),
+    ?assertEqual(binary:copy(<<"z">>, 131072), Body).
+
+%% A caller-supplied connection_handler still runs while livery_h3 keeps
+%% caching peer metadata for requests.
+custom_connection_handler_preserves_peer(Config) ->
+    {Status, _, Body, _} = get(Config, <<"/">>),
+    ?assertEqual(200, Status),
+    ?assertEqual(<<"peer-ok">>, Body),
+    receive
+        {custom_conn_handler, QuicConn} when is_pid(QuicConn) -> ok
+    after 2000 -> ct:fail(custom_connection_handler_not_called)
+    end.
+
 %% The handler crashes after its first event. The response has started,
 %% so it cannot become a 500: the stream is reset (RFC 9114 section
 %% 4.1.1) and no second response is written on it.
@@ -419,11 +441,24 @@ assert_no_cancel() ->
 %% Handlers
 %%====================================================================
 
-opts_for(body_too_large_no_disconnect) -> #{max_body => 8};
-opts_for(oversize_upload_delivers_413) -> #{max_body => 8};
-opts_for(oversize_open_upload_delivers_413) -> #{max_body => 8};
-opts_for(ipv4_ip_with_inet6_flag) -> #{ip => {127, 0, 0, 1}, inet6 => true};
-opts_for(_TC) -> #{}.
+opts_for(body_too_large_no_disconnect) ->
+    #{max_body => 8};
+opts_for(oversize_upload_delivers_413) ->
+    #{max_body => 8};
+opts_for(oversize_open_upload_delivers_413) ->
+    #{max_body => 8};
+opts_for(ipv4_ip_with_inet6_flag) ->
+    #{ip => {127, 0, 0, 1}, inet6 => true};
+opts_for(custom_connection_handler_preserves_peer) ->
+    Test = self(),
+    #{
+        connection_handler => fun(QuicConn) ->
+            Test ! {custom_conn_handler, QuicConn},
+            #{}
+        end
+    };
+opts_for(_TC) ->
+    #{}.
 
 stack_for(_TC) -> [].
 
@@ -451,7 +486,9 @@ handler_for(scheme_and_authority_on_request) ->
     fun(R) ->
         livery_resp:text(200, [livery_req:scheme(R), <<" ">>, livery_req:authority(R)])
     end;
-handler_for(peer_on_request) ->
+handler_for(TC) when
+    TC =:= peer_on_request; TC =:= custom_connection_handler_preserves_peer
+->
     fun(R) ->
         Body =
             case livery_req:peer(R) of
@@ -462,6 +499,9 @@ handler_for(peer_on_request) ->
             end,
         livery_resp:text(200, Body)
     end;
+handler_for(large_full_response) ->
+    Body = binary:copy(<<"z">>, 131072),
+    fun(_R) -> livery_resp:text(200, Body) end;
 handler_for(slow_reader_holds_client_back) ->
     fun(R) ->
         %% Count what reached this mailbox twice, without reading. Held
@@ -594,6 +634,9 @@ send_to_gone_client_is_closed(_Config) ->
     ),
     ?assertEqual(
         {error, closed}, livery_h3:send_headers(Stream, 200, [], #{end_stream => true})
+    ),
+    ?assertEqual(
+        {error, closed}, livery_h3:send_full(Stream, 200, [], <<"body">>, #{end_stream => true})
     ),
     ?assertEqual({error, closed}, livery_h3:send_trailers(Stream, [{<<"x">>, <<"y">>}])).
 

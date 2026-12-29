@@ -23,6 +23,14 @@ route(<<"POST">>, <<"/form">>, Req0) ->
         [<<"{\"count\":">>, integer_to_binary(length(Pairs)), <<"}">>],
         Req1
     );
+route(<<"POST">>, <<"/post1m">>, Req0) ->
+    {Bytes, Req1} = count_body(Req0, 0),
+    cowboy_req:reply(
+        200,
+        #{<<"content-type">> => <<"application/json">>},
+        [<<"{\"bytes\":">>, integer_to_binary(Bytes), <<"}">>],
+        Req1
+    );
 route(<<"GET">>, <<"/gzip">>, Req0) ->
     Payload = gzip_payload(),
     case accepts_gzip(Req0) of
@@ -60,6 +68,12 @@ read_body(Req0, Acc) ->
     case cowboy_req:read_body(Req0) of
         {ok, Data, Req1} -> {<<Acc/binary, Data/binary>>, Req1};
         {more, Data, Req1} -> read_body(Req1, <<Acc/binary, Data/binary>>)
+    end.
+
+count_body(Req0, Acc) ->
+    case cowboy_req:read_body(Req0) of
+        {ok, Data, Req1} -> {Acc + byte_size(Data), Req1};
+        {more, Data, Req1} -> count_body(Req1, Acc + byte_size(Data))
     end.
 
 accepts_gzip(Req) ->

@@ -33,9 +33,10 @@ run() ->
     run(#{}).
 
 %% @doc Run the benchmark for one protocol. Options: `protocol'
-%% (`h1' | `h2' | `h3', default `h1'), `workload' (`tiny' | `bytes1k' |
-%% `bytes10k' | `bytes100k' | `echo' | `form' | `gzip', default `tiny'),
-%% `connections', `duration_ms', `warmup_ms', `port'.
+%% (`h1' | `h2' | `h3', default `h1'), `server' (`livery' | `cowboy' |
+%% `roadrunner', default `livery'), `workload' (`tiny' | `bytes1k' |
+%% `bytes10k' | `bytes100k' | `echo' | `form' | `gzip' | `post1m',
+%% default `tiny'), `connections', `duration_ms', `warmup_ms', `port'.
 run(Opts) ->
     Protocol = maps:get(protocol, Opts, h1),
     Server = maps:get(server, Opts, livery),
@@ -131,9 +132,10 @@ compare_servers_to_file(File, Opts) ->
     ok.
 
 compare_servers(Opts) ->
+    Servers = maps:get(servers, Opts, [livery, cowboy, roadrunner]),
     Runs = [
         {Server, Protocol}
-     || Protocol <- [h1, h2], Server <- [livery, cowboy]
+     || Protocol <- [h1, h2], Server <- Servers
     ],
     Results = [
         {Server, Protocol, run(Opts#{server => Server, protocol => Protocol})}
@@ -144,14 +146,14 @@ compare_servers(Opts) ->
 
 report_comparison(Results) ->
     io:format(
-        "~n=== livery vs cowboy ===~n"
-        "~-8s ~-8s ~12s ~10s ~10s ~10s~n",
+        "~n=== server comparison ===~n"
+        "~-12s ~-8s ~12s ~10s ~10s ~10s~n",
         ["server", "proto", "req/s", "p50 ms", "p90 ms", "p99 ms"]
     ),
     lists:foreach(
         fun({Server, Protocol, M}) ->
             io:format(
-                "~-8s ~-8s ~12w ~10.3f ~10.3f ~10.3f~n",
+                "~-12s ~-8s ~12w ~10.3f ~10.3f ~10.3f~n",
                 [
                     atom_to_list(Server),
                     atom_to_list(Protocol),
@@ -238,14 +240,20 @@ ensure_started(livery, h2tls) ->
 ensure_started(livery, h3) ->
     application:ensure_all_started(quic);
 ensure_started(cowboy, _Protocol) ->
-    application:ensure_all_started(cowboy).
+    application:ensure_all_started(cowboy);
+ensure_started(roadrunner, h2tls) ->
+    {ok, _} = application:ensure_all_started(ssl),
+    application:ensure_all_started(roadrunner);
+ensure_started(roadrunner, _Protocol) ->
+    application:ensure_all_started(roadrunner).
 
-%% The reference handler covers five workloads so the benchmark can
+%% The reference handler covers six workloads so the benchmark can
 %% exercise more than a static GET: a tiny JSON GET (`/`), a sized
 %% response (`GET /bytes/<n>`), a JSON echo (`POST /echo`), a 4 KiB
 %% URL-encoded form decode (`POST /form` via `livery_ext:read_form/1`),
-%% and a 4 KiB gzip-compressed JSON response (`GET /gzip` through
-%% `{livery_compress, #{}}`).
+%% a 4 KiB gzip-compressed JSON response (`GET /gzip` through
+%% `{livery_compress, #{}}`), and a 1 MiB streaming POST (`POST /post1m`
+%% read chunk by chunk via `livery_body:read/2`).
 ref_handler() ->
     GzipHandler = livery_middleware:compile(
         [{livery_compress, #{}}],
@@ -257,6 +265,8 @@ ref_handler() ->
                 livery_resp:json(200, ref_read_body(Req));
             {<<"POST">>, <<"/form">>} ->
                 ref_form_handler(Req);
+            {<<"POST">>, <<"/post1m">>} ->
+                ref_stream_post_handler(Req);
             {<<"GET">>, <<"/gzip">>} ->
                 GzipHandler(Req);
             {<<"GET">>, <<"/bytes/", N/binary>>} ->
@@ -264,6 +274,27 @@ ref_handler() ->
             _ ->
                 livery_resp:json(200, <<"{\"ok\":true}">>)
         end
+    end.
+
+ref_stream_post_handler(Req) ->
+    Bytes = ref_count_body(Req),
+    livery_resp:json(200, [<<"{\"bytes\":">>, integer_to_binary(Bytes), <<"}">>]).
+
+ref_count_body(Req) ->
+    case livery_req:body(Req) of
+        {stream, Reader} -> ref_count_chunks(Reader, 0);
+        {buffered, IoData} -> iolist_size(IoData);
+        empty -> 0
+    end.
+
+ref_count_chunks(Reader, Acc) ->
+    case livery_body:read(Reader, 10000) of
+        {ok, Chunk, Reader1} ->
+            ref_count_chunks(Reader1, Acc + iolist_size(Chunk));
+        {done, _Reader1} ->
+            Acc;
+        {error, _, _Reader1} ->
+            Acc
     end.
 
 ref_form_handler(Req) ->
@@ -399,6 +430,29 @@ start_listener(cowboy, h2tls, Opts) ->
         [{port, maps:get(port, Opts, 0)}, {certfile, CertFile}, {keyfile, KeyFile}],
         #{env => #{dispatch => Dispatch}, protocols => [http2]}
     ),
+    {ok, Ref};
+start_listener(roadrunner, Protocol, Opts) when Protocol =:= h1; Protocol =:= h2 ->
+    Ref = roadrunner_ref(Protocol),
+    Proto =
+        case Protocol of
+            h1 -> http1;
+            h2 -> http2
+        end,
+    {ok, _} = roadrunner:start_listener(Ref, #{
+        port => maps:get(port, Opts, 0),
+        protocols => [Proto],
+        routes => bench_roadrunner_h:routes()
+    }),
+    {ok, Ref};
+start_listener(roadrunner, h2tls, Opts) ->
+    Ref = bench_roadrunner_h2tls,
+    {CertFile, KeyFile} = certfiles(),
+    {ok, _} = roadrunner:start_listener(Ref, #{
+        port => maps:get(port, Opts, 0),
+        protocols => [http2],
+        tls => [{certfile, CertFile}, {keyfile, KeyFile}],
+        routes => bench_roadrunner_h:routes()
+    }),
     {ok, Ref}.
 
 listener_port(livery, h1, L) ->
@@ -411,16 +465,22 @@ listener_port(livery, h3, L) ->
     {ok, P} = quic:get_server_port(L),
     P;
 listener_port(cowboy, _Protocol, Ref) ->
-    ranch:get_port(Ref).
+    ranch:get_port(Ref);
+listener_port(roadrunner, _Protocol, Ref) ->
+    roadrunner_listener:port(Ref).
 
 stop_listener(livery, h1, L) -> livery_h1:stop(L);
 stop_listener(livery, h2, L) -> livery_h2:stop(L);
 stop_listener(livery, h2tls, L) -> livery_h2:stop(L);
 stop_listener(livery, h3, L) -> livery_h3:stop(L);
-stop_listener(cowboy, _Protocol, Ref) -> cowboy:stop_listener(Ref).
+stop_listener(cowboy, _Protocol, Ref) -> cowboy:stop_listener(Ref);
+stop_listener(roadrunner, _Protocol, Ref) -> roadrunner:stop_listener(Ref).
 
 cowboy_ref(h1) -> bench_cowboy_h1;
 cowboy_ref(h2) -> bench_cowboy_h2.
+
+roadrunner_ref(h1) -> bench_roadrunner_h1;
+roadrunner_ref(h2) -> bench_roadrunner_h2.
 
 %% Self-signed test cert/key file paths (shared with the test suites).
 certfiles() ->
@@ -462,7 +522,15 @@ build_req_spec(form) ->
         Body
     );
 build_req_spec(gzip) ->
-    make_req_spec(<<"GET">>, <<"/gzip">>, [{<<"accept-encoding">>, <<"gzip">>}], <<>>).
+    make_req_spec(<<"GET">>, <<"/gzip">>, [{<<"accept-encoding">>, <<"gzip">>}], <<>>);
+build_req_spec(post1m) ->
+    Body = ref_payload(1048576),
+    make_req_spec(
+        <<"POST">>,
+        <<"/post1m">>,
+        [{<<"content-type">>, <<"application/octet-stream">>}],
+        Body
+    ).
 
 make_req_spec(<<"GET">>, <<"/">>, [], <<>>) ->
     #{

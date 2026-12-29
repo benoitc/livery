@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Cross-server benchmark: livery vs cowboy vs bandit, over HTTP/1.1
+# Cross-server benchmark: livery vs cowboy vs roadrunner vs bandit, over HTTP/1.1
 # (cleartext, wrk) and HTTP/2 (over TLS, h2load), across a few realistic
 # workloads:
 #
@@ -11,21 +11,23 @@
 #   echo       POST /echo        decode + echo a small JSON body
 #   form       POST /form        4 KiB URL-encoded form decode
 #   gzip       GET  /gzip        4 KiB JSON compressed with gzip
+#   post1m     POST /post1m      1 MiB streaming POST body
 #
 # Each server runs out of process on its own port; an external client
-# drives it, so all three are treated identically and the load generator
-# never shares a VM with the server. Livery and cowboy boot under one BEAM
-# (livery_bench:serve/3); bandit boots under Elixir (Mix.install on first
-# run, needs network). H3 is livery only (cowboy/bandit have no HTTP/3, and
-# external h3 load tools do not interoperate with the QUIC listener), so it
-# is reported separately via livery's in-VM quic_h3 driver.
+# drives it, so all four are treated identically and the load generator
+# never shares a VM with the server. Livery, cowboy, and roadrunner boot
+# under one BEAM (livery_bench:serve/3); bandit boots under Elixir
+# (Mix.install on first run, needs network). H3 is livery only (external
+# h3 load tools do not interoperate with the QUIC listener), so it is
+# reported separately via livery's in-VM quic_h3 driver.
 #
 # Usage:
 #   bench/compare.sh                       # full matrix, 4t/64c/10s
 #   DUR=20 CONN=128 bench/compare.sh
+#   SERVERS="livery roadrunner" DUR=5 bench/compare.sh
 #   SWEEP=1 bench/compare.sh               # also run a concurrency sweep
 #
-# Requires: wrk, h2load, elixir, rebar3, curl.
+# Requires: wrk, h2load, curl, rebar3 (and elixir when bandit is included).
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -35,10 +37,13 @@ CONN="${CONN:-64}"
 THREADS="${THREADS:-4}"
 STREAMS="${STREAMS:-32}"
 SWEEP="${SWEEP:-0}"
+PORT_BASE="${PORT_BASE:-19100}"
+SERVERS_STR="${SERVERS:-livery cowboy roadrunner bandit}"
+read -r -a SERVER_LIST <<<"$SERVERS_STR"
 CERT="$PWD/test/certs/cert.pem"
 KEY="$PWD/test/certs/key.pem"
 
-# name:method:path for each workload. echo/form carry bodies, gzip sets Accept-Encoding.
+# name:method:path for each workload. echo/form/post1m carry bodies, gzip sets Accept-Encoding.
 WORKLOADS=(
     "tiny:GET:/"
     "bytes1k:GET:/bytes/1024"
@@ -47,12 +52,16 @@ WORKLOADS=(
     "echo:POST:/echo"
     "form:POST:/form"
     "gzip:GET:/gzip"
+    "post1m:POST:/post1m"
 )
 ECHO_BODY='{"name":"ada","tags":["one","two","three"],"n":42,"ok":true}'
 
-for tool in wrk h2load curl elixir rebar3; do
+for tool in wrk h2load curl rebar3; do
     command -v "$tool" >/dev/null 2>&1 || { echo "missing required tool: $tool" >&2; exit 1; }
 done
+if [[ " $SERVERS_STR " == *" bandit "* ]]; then
+    command -v elixir >/dev/null 2>&1 || { echo "missing required tool: elixir" >&2; exit 1; }
+fi
 
 echo "Compiling bench profile..."
 rebar3 as bench compile >/dev/null
@@ -82,6 +91,14 @@ wrk.body   = [[$FORM_BODY]]
 wrk.headers["Content-Type"] = "application/x-www-form-urlencoded"
 LUA
 
+# 1 MiB body for POST /post1m (streaming body read).
+dd if=/dev/zero bs=1024 count=1024 2>/dev/null | tr '\0' 'x' >"$TMP/body.1m"
+cat >"$TMP/post1m.lua" <<LUA
+wrk.method = "POST"
+wrk.body   = string.rep("x", 1048576)
+wrk.headers["Content-Type"] = "application/octet-stream"
+LUA
+
 cleanup() { [ -n "${SERVER_PID:-}" ] && kill "$SERVER_PID" 2>/dev/null || true; rm -rf "$TMP"; }
 trap cleanup EXIT
 SERVER_PID=""
@@ -104,6 +121,8 @@ drive_rps() { # mode port name method path conns
                 out=$(wrk -t"$THREADS" -c"$conns" -d"${DUR}s" -s "$TMP/post.lua" "http://127.0.0.1:$port$path" 2>&1) ;;
             form)
                 out=$(wrk -t"$THREADS" -c"$conns" -d"${DUR}s" -s "$TMP/form.lua" "http://127.0.0.1:$port$path" 2>&1) ;;
+            post1m)
+                out=$(wrk -t"$THREADS" -c"$conns" -d"${DUR}s" -s "$TMP/post1m.lua" "http://127.0.0.1:$port$path" 2>&1) ;;
             gzip)
                 out=$(wrk -t"$THREADS" -c"$conns" -d"${DUR}s" -H "Accept-Encoding: gzip" "http://127.0.0.1:$port$path" 2>&1) ;;
             *)
@@ -116,6 +135,8 @@ drive_rps() { # mode port name method path conns
                 out=$(h2load -t"$THREADS" -c"$conns" -m"$STREAMS" -D"$DUR" -d "$TMP/body.json" -H "content-type: application/json" "https://127.0.0.1:$port$path" 2>&1) ;;
             form)
                 out=$(h2load -t"$THREADS" -c"$conns" -m"$STREAMS" -D"$DUR" -d "$TMP/body.form" -H "content-type: application/x-www-form-urlencoded" "https://127.0.0.1:$port$path" 2>&1) ;;
+            post1m)
+                out=$(h2load -t"$THREADS" -c"$conns" -m"$STREAMS" -D"$DUR" -d "$TMP/body.1m" -H "content-type: application/octet-stream" "https://127.0.0.1:$port$path" 2>&1) ;;
             gzip)
                 out=$(h2load -t"$THREADS" -c"$conns" -m"$STREAMS" -D"$DUR" -H "accept-encoding: gzip" "https://127.0.0.1:$port$path" 2>&1) ;;
             *)
@@ -144,7 +165,7 @@ stop_server() { kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/de
 
 run_matrix() { # mode servers...
     local mode="$1"; shift
-    local base=9100; [ "$mode" = h2 ] && base=9110
+    local base="$PORT_BASE"; [ "$mode" = h2 ] && base=$((PORT_BASE + 10))
     local i=0 server port wl name method path rps
     for server in "$@"; do
         port=$((base + i)); i=$((i + 1))
@@ -162,10 +183,10 @@ run_matrix() { # mode servers...
 
 echo
 echo "##### HTTP/1.1 cleartext (wrk), ${THREADS}t/${CONN}c/${DUR}s #####"
-run_matrix h1 livery cowboy bandit
+run_matrix h1 "${SERVER_LIST[@]}"
 echo
 echo "##### HTTP/2 over TLS (h2load, ${STREAMS} streams/conn) #####"
-run_matrix h2 livery cowboy bandit
+run_matrix h2 "${SERVER_LIST[@]}"
 
 echo
 echo "##### HTTP/3 (livery only, in-VM quic_h3) #####"
@@ -177,12 +198,12 @@ ERL_LIBS="$BENCH_LIBS" erl -noshell -pa "$BENCH_PA" \
 if [ "$SWEEP" = 1 ]; then
     echo
     echo "##### Concurrency sweep (tiny GET, HTTP/1.1, wrk) #####"
-    for server in livery cowboy bandit; do
-        start_server h1 "$server" 9140
-        if wait_ready h1 9140; then
+    for server in "${SERVER_LIST[@]}"; do
+        start_server h1 "$server" $((PORT_BASE + 40))
+        if wait_ready h1 $((PORT_BASE + 40)); then
             for c in 16 64 256 1024; do
-                rps=$(drive_rps h1 9140 tiny GET / "$c")
-                printf '%-8s c=%-5s %12s req/s\n' "$server" "$c" "$rps"
+                rps=$(drive_rps h1 $((PORT_BASE + 40)) tiny GET / "$c")
+                printf '%-10s c=%-5s %12s req/s\n' "$server" "$c" "$rps"
             done
         fi
         stop_server
@@ -192,21 +213,21 @@ fi
 # Summary tables, one per protocol: rows = servers, columns = workloads.
 echo
 echo "##### Summary (req/s) #####"
-awk '
+awk -v sorder="$SERVERS_STR" '
 { rps[$1","$2","$3]=$4; servers[$2]=1; wl[$3]=1; modes[$1]=1 }
 END {
-    norder="tiny bytes1k bytes10k bytes100k echo form gzip"; nw=split(norder, W, " ")
-    sorder="livery cowboy bandit"; ns=split(sorder, S, " ")
+    norder="tiny bytes1k bytes10k bytes100k echo form gzip post1m"; nw=split(norder, W, " ")
+    ns=split(sorder, S, " ")
     morder="h1 h2"; nm=split(morder, M, " ")
     for (mi=1; mi<=nm; mi++) {
         m=M[mi]; if (!(m in modes)) continue
         printf "\n[%s]\n", (m=="h1" ? "HTTP/1.1" : "HTTP/2 over TLS")
-        printf "%-9s", "server"
-        for (wi=1; wi<=nw; wi++) printf "%12s", W[wi]
+        printf "%-11s", "server"
+        for (wi=1; wi<=nw; wi++) printf "%11s", W[wi]
         printf "\n"
         for (si=1; si<=ns; si++) {
-            s=S[si]; printf "%-9s", s
-            for (wi=1; wi<=nw; wi++) { k=m","s","W[wi]; printf "%12s", (k in rps ? rps[k] : "-") }
+            s=S[si]; printf "%-11s", s
+            for (wi=1; wi<=nw; wi++) { k=m","s","W[wi]; printf "%11s", (k in rps ? rps[k] : "-") }
             printf "\n"
         }
     }

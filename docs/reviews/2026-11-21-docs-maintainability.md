@@ -4,6 +4,45 @@ Review of `main` at 96be7aa (after 0.14.1, with #122 and #123 merged; #124
 open), made on 2026-11-21 before the next release. It is the first review
 of Livery; the next one updates this file. Nothing in `src/` was changed.
 
+## Update before 0.18.0
+
+Rechecked on 2026-12-29 on `perf/hot-paths` (wire bumps to erlang_h1
+0.16.1, h2 0.21.2, quic 3.5.0, webtransport 0.5.17, and hackney 4.15.1,
+plus hot-path optimizations across dispatch, middleware compilation,
+routing, extractors, compression, and flow-control credit batching, and
+the adversarial and Roadrunner benchmark harnesses). Now 99 modules
+(adding internal `livery_ascii`, grouped under Runtime in `rebar.config`
+and listed with `livery_ascii_tests` in the code map), 55 guides, and 18
+concept and contributor pages, all reachable from the docs index and the
+sidebar.
+
+Docs updated in the same branch to stay aligned with the implementation:
+
+- `docs/concepts/architecture.md`, `docs/concepts/request-lifecycle.md`,
+  `docs/contributing/start-here.md`, and `docs/contributing/code-map.md`:
+  describe H1 running `livery_translator` inline inside `h1_server`,
+  per-scheduler monitor shards in `livery_req_sup`, and `livery_ascii`
+  plus the adversarial benchmark harness.
+- `docs/concepts/middleware-pipeline.md`: describes
+  `livery_middleware:compile/2` pre-compiling stacks once instead of
+  building closure chains per request.
+- `docs/concepts/streaming-and-backpressure.md`: describes batched
+  inbound flow-control credit, the 1 MiB default HTTP/2 connection
+  window, and the HTTP/1.1 TCP 64 KiB read buffer default vs TLS
+  (`buffer` option on `livery_h1`).
+- `bench/README.md`: covers `roadrunner`, `post1m`, `form`, `gzip`, and
+  `bench/adversarial.sh`.
+
+All Erlang snippets and `livery_*` references pass `livery_docs_SUITE`,
+and `rebar3 ex_doc` builds cleanly.
+
+Still open, unchanged: the two items in `docs/features.md` (an external
+HTTP/3 benchmark client, Front-Channel Logout), and item 2 from the
+0.17.2 update (a short "Trust another CA" section in
+`docs/guides/make-http-requests.md`).
+
+Recommendation for this release: nothing blocks 0.18.0.
+
 ## Update before 0.17.2
 
 Rechecked on 2026-12-17 on `main` at 290f324 (#134, hackney 4.14.2),

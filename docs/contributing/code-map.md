@@ -65,7 +65,7 @@ Plain records and the functions that read and build them.
 
 | Modules | Tests |
 |---|---|
-| `livery_req`, `livery_resp`, `livery_ext` (extractors), `livery_multipart` | `livery_req_tests`, `livery_resp_tests`, `livery_ext_tests`, `livery_multipart_tests` |
+| `livery_req`, `livery_resp`, `livery_ext` (extractors), `livery_multipart`, `livery_ascii` (ASCII header/token helpers) | `livery_req_tests`, `livery_resp_tests`, `livery_ext_tests`, `livery_multipart_tests`, `livery_ascii_tests` |
 
 ## Routing and middleware
 
@@ -144,5 +144,5 @@ enters at `livery_client:request/4`. Read
 |---|---|
 | `test/` | EUnit (`*_tests`) and Common Test (`*_SUITE`), plus handlers and fake adapters the tests use |
 | `examples/` | runnable apps (`rebar3 as examples shell`); most have a `livery_example_*_tests` file, and `livery_e2e_SUITE` runs the complete one |
-| `bench/` | the load and latency harness (`rebar3 as bench shell`) |
+| `bench/` | the load, latency, and adversarial harnesses (`rebar3 as bench shell`, `bench/compare.sh`, `bench/adversarial.sh`) |
 | `.agents/skills/` | the foundations check, also run by agents |

@@ -519,7 +519,7 @@ serve_request(Conn, StreamId, Method, Path, Headers, Ctx) ->
                 wire => #{
                     tag => quic_h3,
                     key => Conn,
-                    classify => fun(Event) -> classify(StreamId, Event) end,
+                    stream_id => StreamId,
                     conn => Conn,
                     %% Flow control: credit is granted only as the handler
                     %% reads, so a slow handler holds the client back.
@@ -536,15 +536,6 @@ serve_request(Conn, StreamId, Method, Path, Headers, Ctx) ->
                 }
             })
     end.
-
-%% The quic_h3 events of this request, in livery_translator's terms.
-%% quic_h3 reports a connection close to the owner only, so the
-%% translator learns of a disconnect from the connection's DOWN.
--spec classify(non_neg_integer(), term()) -> livery_translator:event().
-classify(StreamId, {data, StreamId, Chunk, Fin}) -> {data, Chunk, Fin};
-classify(StreamId, {trailers, StreamId, Trailers}) -> {trailers, Trailers};
-classify(StreamId, {stream_reset, StreamId, Reason}) -> {reset, Reason};
-classify(_StreamId, _Event) -> ignore.
 
 -spec build_req(
     pid(),

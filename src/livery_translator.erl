@@ -56,7 +56,8 @@ You do not call it directly.
 -type wire() :: #{
     tag := atom(),
     key := term(),
-    classify := fun((term()) -> event()),
+    classify => fun((term()) -> event()),
+    stream_id => term(),
     conn := pid(),
     credit => none | fun((non_neg_integer()) -> term()),
     on_abandoned := none | fun(() -> term())
@@ -108,6 +109,7 @@ serve(Req, #{adapter := Adapter, stream := Stream, wire := Wire} = Opts) ->
         raw_query = maps:get(raw_query, Opts),
         notifier_pid = self(),
         disc_ref = DiscRef,
+        started_at = erlang:monotonic_time(),
         config = maps:get(config, Opts)
     },
     Started = livery_req_sup:start_request(#{
@@ -140,7 +142,7 @@ is started; it is exported for the unit tests.
     wire := wire()
 }) -> ok.
 translate(Worker, #{body_ref := BodyRef, disc_ref := DiscRef, max_body := Max, wire := Wire}) ->
-    loop(#t{
+    T = #t{
         worker = Worker,
         wmref = erlang:monitor(process, Worker),
         cmref = erlang:monitor(process, maps:get(conn, Wire)),
@@ -148,7 +150,11 @@ translate(Worker, #{body_ref := BodyRef, disc_ref := DiscRef, max_body := Max, w
         disc_ref = DiscRef,
         max = Max,
         wire = Wire
-    }).
+    },
+    case Wire of
+        #{stream_id := StreamId} -> loop_stream(T, StreamId);
+        #{} -> loop(T)
+    end.
 
 -doc """
 Called from the request worker by an adapter about to hand the stream
@@ -216,14 +222,62 @@ loop(
             %% livery_disconnect:local_reset/0); its echo is not a disconnect.
             loop(T#t{fired = true});
         {livery_on_disconnect, DiscRef, Fun} ->
-            loop(T#t{callbacks = livery_disconnect:register(T#t.fired, Fun, T#t.callbacks)});
+            loop(register_disconnect(T, Fun));
         {livery_body_demand, BodyRef, Bytes} ->
             loop(credit(T, Bytes));
         {livery_released, DiscRef} ->
             loop(T#t{body = finished});
         {'DOWN', WMRef, process, Worker, _Reason} ->
-            abandoned(T)
+            finish(T)
     end.
+
+%% Selective stream loop used when the translator runs inside a
+%% long-lived connection process (such as `h1_server' in inline mode)
+%% or on wire libraries whose per-stream events all carry `StreamId'.
+%% Matches only this stream's data, trailers, and reset messages so
+%% connection-wide signals (`closed', `upgraded', `connected', pipelined
+%% `request', and linked `EXIT' messages) stay untouched in the mailbox.
+-spec loop_stream(state(), term()) -> ok.
+loop_stream(
+    #t{
+        worker = Worker,
+        wmref = WMRef,
+        cmref = CMRef,
+        body_ref = BodyRef,
+        disc_ref = DiscRef,
+        wire = #{tag := Tag, key := Key, conn := Conn}
+    } = T,
+    StreamId
+) ->
+    receive
+        {Tag, Key, {data, StreamId, Chunk, Fin}} ->
+            loop_stream(event({data, Chunk, Fin}, T), StreamId);
+        {Tag, Key, {trailers, StreamId, Trailers}} ->
+            loop_stream(event({trailers, Trailers}, T), StreamId);
+        {Tag, Key, {stream_reset, StreamId, Reason}} ->
+            loop_stream(event({reset, Reason}, T), StreamId);
+        {'DOWN', CMRef, process, Conn, Reason} ->
+            loop_stream(fire(T, {connection_closed, Reason}), StreamId);
+        {livery_local_reset, DiscRef} ->
+            loop_stream(T#t{fired = true}, StreamId);
+        {livery_on_disconnect, DiscRef, Fun} ->
+            loop_stream(register_disconnect(T, Fun), StreamId);
+        {livery_body_demand, BodyRef, Bytes} ->
+            loop_stream(credit(T, Bytes), StreamId);
+        {livery_released, DiscRef} ->
+            loop_stream(T#t{body = finished}, StreamId);
+        {'DOWN', WMRef, process, Worker, _Reason} ->
+            finish(T)
+    end.
+
+-spec register_disconnect(state(), fun(() -> term())) -> state().
+register_disconnect(#t{fired = Fired, callbacks = Cbs} = T, Fun) ->
+    T#t{callbacks = livery_disconnect:register(Fired, Fun, Cbs)}.
+
+-spec finish(state()) -> ok.
+finish(#t{cmref = CMRef} = T) ->
+    erlang:demonitor(CMRef, [flush]),
+    abandoned(T).
 
 -spec event(event(), state()) -> state().
 event({data, _Chunk, Fin}, #t{body = dropping} = T) ->

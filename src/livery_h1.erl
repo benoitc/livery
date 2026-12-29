@@ -3,16 +3,18 @@
 HTTP/1.1 adapter on top of the `h1` library.
 
 Starts an `h1` server bound to a Livery middleware stack and
-handler. `h1` runs the handler fun in a process of its own for every
-request and delivers that request's body and trailer events to it as
-`{h1_stream, StreamId, _}` messages. In that process the adapter:
+handler. `h1` runs the adapter's handler fun inline inside the
+connection's `h1_server` process (`handler_mode => inline`) with
+cached peer and client-certificate metadata. In that process the
+adapter:
 
-1. Builds a `#livery_req{}` from the method, path, and headers
-   delivered by `h1`.
-2. Hands over to `livery_translator`, which starts the
-   `livery_req_proc` worker and turns the `{h1_stream, StreamId, _}`
-   events into the `{livery_body, Ref, _}` messages the worker reads via
-   `livery_body`, until the worker exits.
+1. Builds a `#livery_req{}` from the method, path, headers, and cached
+   connection info delivered by `h1`.
+2. Hands over to `livery_translator`, which starts the single
+   `livery_req_proc` worker and selectively turns this stream's
+   `{h1, Conn, {data | trailers | stream_reset, StreamId, ...}}`
+   events into the `{livery_body, Ref, _}` messages the worker reads
+   via `livery_body`, until the worker exits.
 
 Response emission goes through `livery:emit/3` and lands on the
 adapter callbacks (`send_headers/4`, `send_full/5`, `send_data/3`,
@@ -64,6 +66,8 @@ content-length write via `send_full/5` -> `h1:respond/5`.
     max_headers,
     max_header_block_size
 ]).
+
+-compile({inline, [closed_guard/1]}).
 
 %% Public API
 -export([start/1, stop_accepting/1, accept_ws/4, serve_opts/2]).
@@ -237,9 +241,13 @@ send_headers({Conn, StreamId, _Alpn}, Status, Headers, Opts) ->
 %% budget routes through respond/6 so h1 honors it on an early close.
 send_full({Conn, StreamId, _Alpn}, Status, Headers, IoData, Opts) ->
     closed_guard(fun() ->
-        case drain_opts(Opts) of
-            {ok, RespOpts} -> h1:respond(Conn, StreamId, Status, Headers, IoData, RespOpts);
-            none -> h1:respond(Conn, StreamId, Status, Headers, IoData)
+        case Opts of
+            #{early_response_drain := Drain} when Drain =/= default ->
+                h1:respond(Conn, StreamId, Status, Headers, IoData, #{
+                    early_response_drain => to_h1(Drain)
+                });
+            #{} ->
+                h1:respond(Conn, StreamId, Status, Headers, IoData)
         end
     end).
 
@@ -467,6 +475,9 @@ conn_base(Opts, Stack, Handler, Transport, Alpn) ->
         %% Read the socket only as fast as the handler reads the body:
         %% livery_translator gives the credit back with h1:consume/3.
         flow_control => manual,
+        %% Run livery_translator inline inside h1_server so each request
+        %% spawns only the livery_req_proc worker (no intermediate process).
+        handler_mode => inline,
         handler => make_handler_fun(
             Stack, Handler, MaxBody, maps:get(config, Opts, undefined), Transport, Alpn
         )
@@ -495,7 +506,8 @@ copy_keys([K | Rest], Src, Dst) ->
             h1:stream_id(),
             binary(),
             binary(),
-            h1:headers()
+            h1:headers(),
+            h1:handler_conn_info()
         ) -> ok
     ).
 make_handler_fun(Stack, Handler, MaxBody, Config, Transport, Alpn) ->
@@ -508,30 +520,38 @@ make_handler_fun(Stack, Handler, MaxBody, Config, Transport, Alpn) ->
         transport => Transport,
         alpn => Alpn
     },
-    fun(Conn, StreamId, Method, Path, Headers) ->
-        serve_request(Conn, StreamId, Method, Path, Headers, Ctx)
+    fun(Conn, StreamId, Method, Path, Headers, ConnInfo) ->
+        serve_request(Conn, StreamId, Method, Path, Headers, ConnInfo, Ctx)
     end.
 
-%% Runs in the process h1 spawned for the request, which becomes the
-%% request's translator (livery_translator). h1 already sends this
-%% stream's events here as `{h1_stream, StreamId, _}', so nothing needs
-%% registering.
+%% Runs inline in the connection's `h1_server' process, which acts as
+%% the request's translator (`livery_translator') while the worker runs.
+%% Passing `stream_id' selects only this stream's data, trailer, and
+%% reset events so connection-wide signals (`closed', `upgraded',
+%% `connected', pipelined `request', and linked `EXIT' messages) stay
+%% intact for `h1_server' once this function returns.
 -spec serve_request(
-    h1:connection(), h1:stream_id(), binary(), binary(), h1:headers(), map()
+    h1:connection(),
+    h1:stream_id(),
+    binary(),
+    binary(),
+    h1:headers(),
+    h1:handler_conn_info(),
+    map()
 ) -> ok.
-serve_request(Conn, StreamId, Method, Path, Headers, Ctx) ->
+serve_request(Conn, StreamId, Method, Path, Headers, ConnInfo, Ctx) ->
     #{transport := Transport, alpn := Alpn} = Ctx,
     {RawPath, RawQuery} = livery_translator:split_query(Path),
     Stream = {Conn, StreamId, Alpn},
-    Req = build_req(Stream, Method, RawPath, Headers, Transport),
+    Req = build_req(Stream, Method, RawPath, Headers, Transport, ConnInfo),
     livery_translator:serve(Req, Ctx#{
         adapter => ?MODULE,
         stream => Stream,
         raw_query => RawQuery,
         wire => #{
-            tag => h1_stream,
-            key => StreamId,
-            classify => fun classify/1,
+            tag => h1,
+            key => Conn,
+            stream_id => StreamId,
             conn => Conn,
             %% The server runs with `flow_control => manual': h1 stops reading
             %% the socket once its window is full, and resumes as the
@@ -546,21 +566,15 @@ serve_request(Conn, StreamId, Method, Path, Headers, Ctx) ->
         }
     }).
 
-%% The h1 events of this request, in livery_translator's terms.
--spec classify(term()) -> livery_translator:event().
-classify({data, Chunk, Fin}) -> {data, Chunk, Fin};
-classify({trailers, Trailers}) -> {trailers, Trailers};
-classify({stream_reset, Reason}) -> {reset, Reason};
-classify(_Event) -> ignore.
-
 -spec build_req(
     stream(),
     binary(),
     binary(),
     h1:headers(),
-    tcp | ssl
+    tcp | ssl,
+    h1:handler_conn_info()
 ) -> livery_req:req().
-build_req({Conn, _StreamId, _Alpn} = Stream, Method, Path, Headers, Transport) ->
+build_req({Conn, _StreamId, _Alpn} = Stream, Method, Path, Headers, Transport, ConnInfo) ->
     %% `h1_parse_erl` already lowercases every header name on the wire.
     #livery_req{
         protocol = h1,
@@ -572,9 +586,14 @@ build_req({Conn, _StreamId, _Alpn} = Stream, Method, Path, Headers, Transport) -
         adapter = ?MODULE,
         stream = Stream,
         engine_pid = Conn,
-        peer = conn_peer(Conn),
-        tls = tls_info(Conn, Transport)
+        peer = peer_from_info(maps:get(peer, ConnInfo, {error, closed})),
+        tls = tls_info(maps:get(peercert, ConnInfo, {error, no_peercert}), Transport)
     }.
+
+-spec peer_from_info({ok, {inet:ip_address(), inet:port_number()}} | {error, term()}) ->
+    {inet:ip_address(), inet:port_number()} | undefined.
+peer_from_info({ok, Peer}) -> Peer;
+peer_from_info(_) -> undefined.
 
 scheme(ssl) -> <<"https">>;
 scheme(_) -> <<"http">>.
@@ -588,6 +607,6 @@ host(Headers) ->
 
 %% `undefined' marks a plaintext listener, which the WebSocket handoff
 %% relies on to pick `ws' over `wss'.
--spec tls_info(h1:connection(), tcp | ssl) -> undefined | livery_tls:info().
-tls_info(Conn, ssl) -> livery_tls:info(h1:peercert(Conn));
-tls_info(_Conn, _) -> undefined.
+-spec tls_info({ok, binary()} | {error, term()}, tcp | ssl) -> undefined | livery_tls:info().
+tls_info(PeerCert, ssl) -> livery_tls:info(PeerCert);
+tls_info(_PeerCert, _) -> undefined.

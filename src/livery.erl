@@ -220,27 +220,27 @@ unsatisfiable range emits `416`.
 """.
 -spec emit(module(), livery_adapter:stream(), livery_resp:resp()) ->
     ok | {error, term()}.
-emit(Adapter, Stream, #livery_resp{} = Resp) ->
-    Status = livery_resp:status(Resp),
-    Headers = livery_resp:headers(Resp),
-    Body = livery_resp:body(Resp),
-    Trailers = livery_resp:trailers(Resp),
-    EndOpts = drain_opts(livery_resp:early_response_drain(Resp)),
-    emit_body(Adapter, Stream, Status, Headers, Body, Trailers, EndOpts).
+emit(Adapter, Stream, #livery_resp{
+    status = Status,
+    headers = Headers,
+    body = Body,
+    trailers = Trailers,
+    early_response_drain = Drain
+}) ->
+    emit_body(Adapter, Stream, Status, Headers, Body, Trailers, drain_opts(Drain)).
 
-%% Base send-opts carrying the per-response early-response drain budget.
-%% `default' adds nothing, so the adapter falls back to the listener
-%% budget; any other value is passed through for the adapter to honor on
-%% the stream-terminating call.
-drain_opts(default) -> #{};
-drain_opts(Drain) -> #{early_response_drain => Drain}.
+%% Stream-terminating send-opts carrying any per-response early-response
+%% drain budget. `default' returns a literal map (no allocation on the
+%% common path).
+drain_opts(default) -> #{end_stream => true};
+drain_opts(Drain) -> #{end_stream => true, early_response_drain => Drain}.
 
 emit_body(_Adapter, _Stream, _Status, _Hs, taken_over, _Trailers, _EndOpts) ->
     %% Stream/socket was handed off (e.g. via livery_ws:upgrade/3).
     %% The adapter no longer owns it; nothing more to emit.
     ok;
 emit_body(Adapter, Stream, Status, Hs, empty, _Trailers, EndOpts) ->
-    send_headers(Adapter, Stream, Status, Hs, EndOpts#{end_stream => true});
+    send_headers(Adapter, Stream, Status, Hs, EndOpts);
 emit_body(Adapter, Stream, Status, Hs, {full, <<>>}, Trailers, EndOpts) ->
     send_empty(Adapter, Stream, Status, Hs, Trailers, EndOpts);
 emit_body(Adapter, Stream, Status, Hs, {full, IoData}, Trailers, EndOpts) when
@@ -297,7 +297,7 @@ emit_body(Adapter, Stream, _Status, _Hs, {upgrade, _Kind, _State}, _Trailers, _E
 emit_full_nonempty(Adapter, Stream, Status, Hs, IoData, undefined, EndOpts) ->
     case erlang:function_exported(Adapter, send_full, 5) of
         true ->
-            send_full(Adapter, Stream, Status, Hs, IoData, EndOpts#{end_stream => true});
+            send_full(Adapter, Stream, Status, Hs, IoData, EndOpts);
         false ->
             emit_full_granular(Adapter, Stream, Status, Hs, IoData, undefined)
     end;
@@ -307,7 +307,7 @@ emit_full_nonempty(Adapter, Stream, Status, Hs, IoData, Trailers, _EndOpts) ->
 %% A response without body bytes: the headers end the stream, unless
 %% trailers follow them.
 send_empty(Adapter, Stream, Status, Hs, undefined, EndOpts) ->
-    send_headers(Adapter, Stream, Status, Hs, EndOpts#{end_stream => true});
+    send_headers(Adapter, Stream, Status, Hs, EndOpts);
 send_empty(Adapter, Stream, Status, Hs, Trailers, _EndOpts) ->
     case send_headers(Adapter, Stream, Status, Hs, #{end_stream => false}) of
         ok -> emit_trailers(Adapter, Stream, Trailers);
@@ -327,7 +327,7 @@ emit_file(Adapter, Stream, Status, Hs, Path, Range, Trailers) ->
             {error, Reason};
         {ok, Offset, 0, FileSize} ->
             {Status1, Hs1} = file_headers(Status, Hs, Offset, 0, FileSize, Range),
-            send_empty(Adapter, Stream, Status1, Hs1, Trailers, #{});
+            send_empty(Adapter, Stream, Status1, Hs1, Trailers, #{end_stream => true});
         {ok, Offset, Length, FileSize} ->
             {Status1, Hs1} = file_headers(Status, Hs, Offset, Length, FileSize, Range),
             case send_headers(Adapter, Stream, Status1, Hs1, #{end_stream => false}) of

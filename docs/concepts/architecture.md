@@ -79,11 +79,14 @@ question: how do I make this library send headers?
 
 ## Per-request process
 
-Each wire library runs the adapter in a process of its own for every
-request. That process becomes the request's translator
-(`livery_translator`): it starts a short-lived worker through
-`livery_req_sup:start_request/1`, then turns the library's body events
-into messages for it until the worker exits. The worker:
+Every inbound request runs your middleware and handler in a short-lived
+`livery_req_proc` worker started through
+`livery_req_sup:start_request/1`, paired with `livery_translator`, which
+turns the wire library's body events into messages for the worker until
+it exits. On HTTP/1.1, which serves one request at a time per
+connection, the connection loop itself acts as the translator so only
+the worker is spawned; on HTTP/2 and HTTP/3 the wire library runs the
+translator per stream. The worker:
 
 1. Owns the body reference and receives `{livery_body, Ref, _}`
    messages from the adapter.
@@ -127,23 +130,26 @@ The choices below follow from them.
 crash: it runs in its own worker, so a slow handler never stalls the
 listener and a crash becomes a `500` without touching anything else.
 
-**The translator.** Each wire library already starts a process per
-request; that process becomes the request's translator. It turns the
-library's events into the `{livery_body, Ref, _}` messages the body
-reader understands, so neither your handler nor `livery_body` ever sees
-a protocol-specific message (rule 3). It enforces `max_body` before the
-bytes reach the worker's mailbox, gives flow-control credit back to the
-library as the handler reads (rule 4), and notices a
-disconnect while the handler is busy in your code. Keeping all of that
-out of the worker also means a handler free to `receive` cannot swallow
-a wire message by accident. `livery_translator` is shared by the three
-adapters, so body limits and disconnects behave the same everywhere.
+**The translator.** `livery_translator` sits between the wire library
+and the worker (inline in the connection loop on HTTP/1.1, and in a
+per-stream process on HTTP/2 and HTTP/3). It turns the library's events
+into the `{livery_body, Ref, _}` messages the body reader understands,
+so neither your handler nor `livery_body` ever sees a protocol-specific
+message (rule 3). It enforces `max_body` before the bytes reach the
+worker's mailbox, gives flow-control credit back to the library as the
+handler reads (rule 4), and notices a disconnect while the handler is
+busy in your code. Keeping all of that out of the worker also means a
+handler free to `receive` cannot swallow a wire message by accident.
+`livery_translator` is shared by the three adapters, so body limits and
+disconnects behave the same everywhere.
 
-**An admission counter, not a supervisor.** `livery_req_sup` is a
-`gen_server` that counts requests in flight. Workers are started in the
-calling process with `proc_lib:spawn`, so starting one never has to
-wait its turn behind a single process, and the counter goes down on the
-worker's `DOWN`, so even a killed worker is accounted for.
+**An admission counter, not a supervisor.** `livery_req_sup` owns the
+lock-free counter of requests in flight and a pool of per-scheduler
+monitor shards. Workers are started in the calling process with
+`proc_lib:spawn_opt`, so starting one never waits behind a single
+process, and each shard decrements the counter on the worker's `DOWN`,
+so even a killed worker is accounted for without serializing high
+request rates through one process.
 
 **Who owns what.** Listeners belong to the wire libraries, under their
 own supervisors. A service belongs to the application that starts it:

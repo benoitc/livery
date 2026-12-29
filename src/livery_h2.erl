@@ -37,11 +37,7 @@ in `capabilities/1`.
 %% same ones.
 -define(CONN_KEYS, [settings, enable_connect_protocol]).
 
-%% h2:server_opts() declares `cert' and `key' as required map keys,
-%% which is wrong for h2c (tcp transport). Suppress the cascading
-%% contract-mismatch warning on our entry points until h2's spec
-%% relaxes those keys to optional.
--dialyzer({nowarn_function, [start/1, start/3]}).
+-compile({inline, [closed_guard/1, to_bin/1]}).
 
 -export([start/1, accept_ws/4, accept_wt/4, serve_opts/2]).
 
@@ -157,7 +153,7 @@ send_headers({Conn, StreamId, _Alpn}, Status, Headers, Opts) ->
     livery_adapter:send_result().
 send_data({Conn, StreamId, _Alpn}, IoData, Opts) ->
     EndStream = maps:get(end_stream, Opts, false),
-    closed_guard(fun() -> h2:send_data(Conn, StreamId, iolist_to_binary(IoData), EndStream) end).
+    closed_guard(fun() -> h2:send_data(Conn, StreamId, to_bin(IoData), EndStream) end).
 
 %% Coalesced full response: HEADERS + DATA in one h2 call (and one
 %% socket write). h2:respond/5 falls back to the granular path itself
@@ -171,9 +167,11 @@ send_data({Conn, StreamId, _Alpn}, IoData, Opts) ->
 ) ->
     livery_adapter:send_result().
 send_full({Conn, StreamId, _Alpn}, Status, Headers, IoData, _Opts) ->
-    closed_guard(fun() ->
-        h2:respond(Conn, StreamId, Status, Headers, iolist_to_binary(IoData))
-    end).
+    closed_guard(fun() -> h2:respond(Conn, StreamId, Status, Headers, to_bin(IoData)) end).
+
+-spec to_bin(iodata()) -> binary().
+to_bin(Bin) when is_binary(Bin) -> Bin;
+to_bin(Io) -> iolist_to_binary(Io).
 
 -spec send_trailers(stream(), [{binary(), binary()}]) ->
     livery_adapter:send_result().
@@ -360,6 +358,9 @@ serve_opts(Opts, Alpn) ->
 conn_base(Opts, Stack, Handler, Transport, Alpn) ->
     MaxBody = maps:get(max_body, Opts, ?DEFAULT_MAX_BODY),
     #{
+        %% Start every accepted stream in manual flow control from byte 0,
+        %% closing the race window before set_stream_handler/4 runs.
+        flow_control => manual,
         handler => make_handler_fun(
             Stack, Handler, MaxBody, maps:get(config, Opts, undefined), Transport, Alpn
         )
@@ -388,7 +389,8 @@ copy_keys([K | Rest], Src, Dst) ->
             h2:stream_id(),
             binary(),
             binary(),
-            h2:headers()
+            h2:headers(),
+            h2:conn_info()
         ) -> ok
     ).
 make_handler_fun(Stack, Handler, MaxBody, Config, Transport, Alpn) ->
@@ -401,8 +403,8 @@ make_handler_fun(Stack, Handler, MaxBody, Config, Transport, Alpn) ->
         transport => Transport,
         alpn => Alpn
     },
-    fun(Conn, StreamId, Method, Path, Headers) ->
-        serve_request(Conn, StreamId, Method, Path, Headers, Ctx)
+    fun(Conn, StreamId, Method, Path, Headers, ConnInfo) ->
+        serve_request(Conn, StreamId, Method, Path, Headers, ConnInfo, Ctx)
     end.
 
 %% Runs in the process h2 spawned for the request, which becomes the
@@ -410,23 +412,25 @@ make_handler_fun(Stack, Handler, MaxBody, Config, Transport, Alpn) ->
 %% replays what already arrived into this mailbox, in order. A stream
 %% that is already gone (the client left) gets no worker.
 -spec serve_request(
-    h2:connection(), h2:stream_id(), binary(), binary(), h2:headers(), map()
+    h2:connection(),
+    h2:stream_id(),
+    binary(),
+    binary(),
+    h2:headers(),
+    h2:conn_info(),
+    map()
 ) -> ok.
-serve_request(Conn, StreamId, Method, Path, Headers, Ctx) ->
+serve_request(Conn, StreamId, Method, Path, Headers, ConnInfo, Ctx) ->
     #{transport := Transport, alpn := Alpn} = Ctx,
     {RawPath, RawQuery} = livery_translator:split_query(
         livery_translator:request_target(Method, Path, Headers)
     ),
     Stream = {Conn, StreamId, Alpn},
-    %% Register before anything else: until then h2 grants the client
-    %% credit on its own, so the shorter that stretch, the tighter the
-    %% flow control. Building the request asks the connection for the
-    %% peer and TLS details, so it comes after.
     case set_stream_handler(Conn, StreamId, self(), manual) of
         {error, _} ->
             ok;
         _Registered ->
-            Req = build_req(Stream, Method, RawPath, Headers, Transport),
+            Req = build_req(Stream, Method, RawPath, Headers, Transport, ConnInfo),
             livery_translator:serve(Req, Ctx#{
                 adapter => ?MODULE,
                 stream => Stream,
@@ -434,7 +438,7 @@ serve_request(Conn, StreamId, Method, Path, Headers, Ctx) ->
                 wire => #{
                     tag => h2,
                     key => Conn,
-                    classify => fun(Event) -> classify(StreamId, Event) end,
+                    stream_id => StreamId,
                     conn => Conn,
                     %% Flow control: the window opens only as the handler
                     %% reads, so a slow handler holds the client back.
@@ -447,15 +451,6 @@ serve_request(Conn, StreamId, Method, Path, Headers, Ctx) ->
                 }
             })
     end.
-
-%% The h2 events of this request, in livery_translator's terms. Other
-%% connection events (`closed', `goaway') are ignored: the translator
-%% watches the connection process itself.
--spec classify(h2:stream_id(), term()) -> livery_translator:event().
-classify(StreamId, {data, StreamId, Chunk, Fin}) -> {data, Chunk, Fin};
-classify(StreamId, {trailers, StreamId, Trailers}) -> {trailers, Trailers};
-classify(StreamId, {stream_reset, StreamId, Reason}) -> {reset, Reason};
-classify(_StreamId, _Event) -> ignore.
 
 %% Register `Pid' as the stream's handler, with `manual' or `auto' flow
 %% control. Like the send callbacks, a connection that is already
@@ -482,9 +477,10 @@ hand_off(Conn, StreamId, #livery_req{notifier_pid = Translator} = Req) ->
     binary(),
     binary(),
     h2:headers(),
-    tcp | ssl
+    tcp | ssl,
+    h2:conn_info()
 ) -> livery_req:req().
-build_req({Conn, _StreamId, _Alpn} = Stream, Method, Path, Headers, Transport) ->
+build_req({Conn, _StreamId, _Alpn} = Stream, Method, Path, Headers, Transport, ConnInfo) ->
     {Authority, Scheme, AppHeaders} = split_h2_headers(Headers),
     %% RFC 9113 section 8.2 enforces lowercase header names on the wire.
     #livery_req{
@@ -497,14 +493,19 @@ build_req({Conn, _StreamId, _Alpn} = Stream, Method, Path, Headers, Transport) -
         adapter = ?MODULE,
         stream = Stream,
         engine_pid = Conn,
-        peer = h2_peer(Conn),
-        tls = tls_info(Conn, Transport)
+        peer = peer_from_info(maps:get(peer, ConnInfo, {error, closed})),
+        tls = tls_info(maps:get(peercert, ConnInfo, {error, no_peercert}), Transport)
     }.
 
+-spec peer_from_info({ok, {inet:ip_address(), inet:port_number()}} | {error, term()}) ->
+    {inet:ip_address(), inet:port_number()} | undefined.
+peer_from_info({ok, Peer}) -> Peer;
+peer_from_info(_) -> undefined.
+
 %% `undefined' marks an h2c listener.
--spec tls_info(h2:connection(), tcp | ssl) -> undefined | livery_tls:info().
-tls_info(Conn, ssl) -> livery_tls:peer(fun() -> h2:peercert(Conn) end);
-tls_info(_Conn, _) -> undefined.
+-spec tls_info({ok, binary()} | {error, term()}, tcp | ssl) -> undefined | livery_tls:info().
+tls_info(PeerCert, ssl) -> livery_tls:info(PeerCert);
+tls_info(_PeerCert, _) -> undefined.
 
 %% Single pass over the headers delivered by `h2` (>= 0.10.2): extract
 %% `:authority' and `:scheme', strip them from the application-visible

@@ -127,6 +127,7 @@ default `404`/`405` responses.
 -spec router_handler(livery_router:router(), map()) ->
     fun((livery_req:req()) -> livery_resp:resp()).
 router_handler(Router, Opts) ->
+    CompiledRouter = compile_route_middleware(Router),
     NotFound = maps:get(not_found, Opts, fun default_not_found/1),
     NotAllowed = maps:get(
         method_not_allowed,
@@ -136,7 +137,9 @@ router_handler(Router, Opts) ->
     fun(Req) ->
         Method = livery_req:method(Req),
         Path = livery_req:path(Req),
-        case livery_router:match(Method, Path, Router) of
+        case livery_router:match(Method, Path, CompiledRouter) of
+            {ok, Handler, Bindings, undefined} ->
+                call_route_handler(Handler, maybe_set_bindings(Bindings, Req));
             {ok, Handler, Bindings, Meta} ->
                 Req1 = maybe_set_bindings(Bindings, Req),
                 %% A route may carry its own middleware stack under
@@ -149,6 +152,34 @@ router_handler(Router, Opts) ->
                 NotAllowed(Req, Methods)
         end
     end.
+
+-spec compile_route_middleware(livery_router:router()) -> livery_router:router().
+compile_route_middleware(Router) ->
+    Routes = livery_router:routes(Router),
+    case lists:any(fun route_has_middleware/1, Routes) of
+        false ->
+            Router;
+        true ->
+            livery_router:compile([precompile_route(R) || R <- Routes])
+    end.
+
+-spec route_has_middleware(livery_router:route()) -> boolean().
+route_has_middleware({_Method, _Pattern, _Handler, #{middleware := [_ | _]}}) ->
+    true;
+route_has_middleware(_) ->
+    false.
+
+-spec precompile_route(livery_router:route()) -> livery_router:route().
+precompile_route({Method, Pattern, Handler, #{middleware := [_ | _] = Stack}}) ->
+    {Method, Pattern, livery_middleware:compile(Stack, Handler), undefined};
+precompile_route({Method, Pattern, Handler, _Meta}) ->
+    {Method, Pattern, Handler, undefined}.
+
+-spec call_route_handler(livery_middleware:handler(), livery_req:req()) -> livery_resp:resp().
+call_route_handler(Fun, Req) when is_function(Fun, 1) ->
+    Fun(Req);
+call_route_handler({Mod, Fun}, Req) ->
+    Mod:Fun(Req).
 
 -spec maybe_set_bindings(#{binary() => binary()}, livery_req:req()) -> livery_req:req().
 maybe_set_bindings(Bindings, #livery_req{bindings = Existing} = Req) when

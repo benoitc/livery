@@ -106,8 +106,7 @@ match(Method, Path, #node{exact = Exact} = Router) ->
         {ok, Handlers} ->
             pick_handler(Method, Handlers, #{});
         error ->
-            Segments = split(Path),
-            case walk(Segments, Router, #{}) of
+            case walk_path(strip_leading_slashes(Path), Router) of
                 {match, Handlers, Bindings} ->
                     pick_handler(Method, Handlers, Bindings);
                 nomatch ->
@@ -213,46 +212,133 @@ insert([Segment | Rest], Method, Handler, Meta, Node) ->
 %% Matching
 %%====================================================================
 
--spec walk([binary()], #node{}, bindings()) ->
+-spec strip_leading_slashes(binary()) -> binary().
+strip_leading_slashes(<<$/, Rest/binary>>) ->
+    strip_leading_slashes(Rest);
+strip_leading_slashes(Bin) ->
+    Bin.
+
+-spec strip_query(binary()) -> binary().
+strip_query(Bin) ->
+    strip_query(Bin, Bin, 0).
+
+-spec strip_query(binary(), binary(), non_neg_integer()) -> binary().
+strip_query(<<$?, _/binary>>, Bin, Pos) ->
+    binary:part(Bin, 0, Pos);
+strip_query(<<_, Rest/binary>>, Bin, Pos) ->
+    strip_query(Rest, Bin, Pos + 1);
+strip_query(<<>>, Bin, _Pos) ->
+    Bin.
+
+%% Walk a path binary directly in a single pass, stopping at `/' and `?'
+%% without splitting into a segment list or re-joining wildcard tails.
+-spec walk_path(binary(), #node{}) ->
     {match, handlers(), bindings()} | nomatch.
-walk([], #node{handlers = Hs}, Bindings) when map_size(Hs) > 0 ->
+walk_path(<<>>, Node) ->
+    walk_end(Node, #{});
+walk_path(<<$?, _/binary>>, Node) ->
+    walk_end(Node, #{});
+walk_path(Bin, Node) ->
+    walk_nonempty(Bin, Node, #{}).
+
+-spec walk_end(#node{}, bindings()) ->
+    {match, handlers(), bindings()} | nomatch.
+walk_end(#node{handlers = Hs}, Bindings) when map_size(Hs) > 0 ->
     {match, Hs, Bindings};
-walk([], #node{wildcard = {Name, Hs}}, Bindings) when map_size(Hs) > 0 ->
+walk_end(#node{wildcard = {Name, Hs}}, Bindings) when map_size(Hs) > 0 ->
     {match, Hs, maps:put(Name, <<>>, Bindings)};
-walk([], _Node, _Bindings) ->
-    nomatch;
-walk(Segments = [Seg | Rest], Node, Bindings) ->
-    case try_static(Seg, Rest, Node, Bindings) of
+walk_end(_Node, _Bindings) ->
+    nomatch.
+
+-spec walk_nonempty(binary(), #node{}, bindings()) ->
+    {match, handlers(), bindings()} | nomatch.
+walk_nonempty(Bin, Node, Bindings) ->
+    case scan_seg(Bin, 0) of
+        {more, Pos, Tail} ->
+            walk_more(binary:part(Bin, 0, Pos), Tail, Bin, Node, Bindings);
+        {last_q, Pos} ->
+            walk_last(binary:part(Bin, 0, Pos), Node, Bindings);
+        last ->
+            walk_last(Bin, Node, Bindings)
+    end.
+
+-spec scan_seg(binary(), non_neg_integer()) ->
+    {more, non_neg_integer(), binary()} | {last_q, non_neg_integer()} | last.
+scan_seg(<<$/, Rest/binary>>, Pos) ->
+    {more, Pos, Rest};
+scan_seg(<<$?, _/binary>>, Pos) ->
+    {last_q, Pos};
+scan_seg(<<_, Rest/binary>>, Pos) ->
+    scan_seg(Rest, Pos + 1);
+scan_seg(<<>>, _Pos) ->
+    last.
+
+-spec walk_more(binary(), binary(), binary(), #node{}, bindings()) ->
+    {match, handlers(), bindings()} | nomatch.
+walk_more(Seg, Tail, Whole, #node{static = Children} = Node, Bindings) ->
+    case try_static_more(Seg, Tail, Children, Bindings) of
         {match, _, _} = M ->
             M;
         nomatch ->
-            case try_param(Seg, Rest, Node, Bindings) of
+            case try_param_more(Seg, Tail, Node, Bindings) of
                 {match, _, _} = M -> M;
-                nomatch -> try_wildcard(Segments, Node, Bindings)
+                nomatch -> try_wildcard_bin(Whole, Node, Bindings)
             end
     end.
 
--spec try_static(binary(), [binary()], #node{}, bindings()) ->
+-spec walk_last(binary(), #node{}, bindings()) ->
     {match, handlers(), bindings()} | nomatch.
-try_static(Seg, Rest, #node{static = Children}, Bindings) ->
-    case maps:find(Seg, Children) of
-        {ok, Child} -> walk(Rest, Child, Bindings);
-        error -> nomatch
+walk_last(Seg, #node{static = Children} = Node, Bindings) ->
+    case try_static_last(Seg, Children, Bindings) of
+        {match, _, _} = M ->
+            M;
+        nomatch ->
+            case try_param_last(Seg, Node, Bindings) of
+                {match, _, _} = M -> M;
+                nomatch -> try_wildcard_bin(Seg, Node, Bindings)
+            end
     end.
 
--spec try_param(binary(), [binary()], #node{}, bindings()) ->
+-spec try_static_more(binary(), binary(), #{binary() => #node{}}, bindings()) ->
     {match, handlers(), bindings()} | nomatch.
-try_param(_Seg, _Rest, #node{param = undefined}, _Bindings) ->
-    nomatch;
-try_param(Seg, Rest, #node{param = {Name, Child}}, Bindings) ->
-    walk(Rest, Child, maps:put(Name, Seg, Bindings)).
+try_static_more(Seg, Tail, Children, Bindings) when map_size(Children) > 0 ->
+    case maps:find(Seg, Children) of
+        {ok, Child} -> walk_nonempty(Tail, Child, Bindings);
+        error -> nomatch
+    end;
+try_static_more(_Seg, _Tail, _Children, _Bindings) ->
+    nomatch.
 
--spec try_wildcard([binary()], #node{}, bindings()) ->
+-spec try_static_last(binary(), #{binary() => #node{}}, bindings()) ->
     {match, handlers(), bindings()} | nomatch.
-try_wildcard(_Segments, #node{wildcard = undefined}, _Bindings) ->
+try_static_last(Seg, Children, Bindings) when map_size(Children) > 0 ->
+    case maps:find(Seg, Children) of
+        {ok, Child} -> walk_end(Child, Bindings);
+        error -> nomatch
+    end;
+try_static_last(_Seg, _Children, _Bindings) ->
+    nomatch.
+
+-spec try_param_more(binary(), binary(), #node{}, bindings()) ->
+    {match, handlers(), bindings()} | nomatch.
+try_param_more(_Seg, _Tail, #node{param = undefined}, _Bindings) ->
     nomatch;
-try_wildcard(Segments, #node{wildcard = {Name, Hs}}, Bindings) ->
-    {match, Hs, maps:put(Name, join(Segments), Bindings)}.
+try_param_more(Seg, Tail, #node{param = {Name, Child}}, Bindings) ->
+    walk_nonempty(Tail, Child, maps:put(Name, Seg, Bindings)).
+
+-spec try_param_last(binary(), #node{}, bindings()) ->
+    {match, handlers(), bindings()} | nomatch.
+try_param_last(_Seg, #node{param = undefined}, _Bindings) ->
+    nomatch;
+try_param_last(Seg, #node{param = {Name, Child}}, Bindings) ->
+    walk_end(Child, maps:put(Name, Seg, Bindings)).
+
+-spec try_wildcard_bin(binary(), #node{}, bindings()) ->
+    {match, handlers(), bindings()} | nomatch.
+try_wildcard_bin(_Rest, #node{wildcard = undefined}, _Bindings) ->
+    nomatch;
+try_wildcard_bin(Rest, #node{wildcard = {Name, Hs}}, Bindings) ->
+    {match, Hs, maps:put(Name, strip_query(Rest), Bindings)}.
 
 -spec pick_handler(method(), handlers(), bindings()) ->
     {ok, handler(), bindings(), meta()}

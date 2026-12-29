@@ -294,8 +294,7 @@ event({data, <<>>, true}, T) ->
 event({data, Chunk, Fin}, #t{body = {accepting, Bytes}, max = Max} = T) ->
     case livery_body:account(Bytes, Chunk, Max) of
         {ok, _Bytes1} when Fin ->
-            send(T, {data, Chunk}),
-            send(T, eof),
+            send(T, {data_eof, Chunk}),
             T#t{body = finished};
         {ok, Bytes1} ->
             send(T, {data, Chunk}),

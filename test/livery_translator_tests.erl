@@ -82,7 +82,7 @@ forwards_chunks_in_order_then_eof_test() ->
     wire(T, {chunk, <<"a">>, false}),
     wire(T, {chunk, <<"b">>, false}),
     wire(T, {chunk, <<"c">>, true}),
-    ?assertEqual([{data, <<"a">>}, {data, <<"b">>}, {data, <<"c">>}, eof], body_msgs(T)).
+    ?assertEqual([{data, <<"a">>}, {data, <<"b">>}, {data_eof, <<"c">>}], body_msgs(T)).
 
 empty_final_chunk_is_eof_test() ->
     T = start(infinity),
@@ -177,14 +177,14 @@ ignored_event_is_consumed_test() ->
     #{pid := Pid} = T = start(infinity),
     wire(T, {goaway, 0}),
     wire(T, {chunk, <<"a">>, true}),
-    ?assertEqual([{data, <<"a">>}, eof], body_msgs(T)),
+    ?assertEqual([{data_eof, <<"a">>}], body_msgs(T)),
     ?assertEqual({message_queue_len, 0}, process_info(Pid, message_queue_len)).
 
 other_key_stays_in_the_mailbox_test() ->
     #{pid := Pid} = T = start(infinity),
     Pid ! {?TAG, make_ref(), {chunk, <<"not mine">>, true}},
     wire(T, {chunk, <<"mine">>, true}),
-    ?assertEqual([{data, <<"mine">>}, eof], body_msgs(T)),
+    ?assertEqual([{data_eof, <<"mine">>}], body_msgs(T)),
     ?assertEqual({message_queue_len, 1}, process_info(Pid, message_queue_len)).
 
 split_query_test() ->
@@ -347,7 +347,7 @@ stream_id_mode_leaves_conn_signals_untouched_test() ->
     ?assert(is_pid(InlineProc)),
     receive
         {worker_msgs, Msgs} ->
-            ?assertEqual([{data, <<"hi">>}, eof], Msgs)
+            ?assertEqual([{data_eof, <<"hi">>}], Msgs)
     after 1000 -> error(no_worker_msgs)
     end,
     receive

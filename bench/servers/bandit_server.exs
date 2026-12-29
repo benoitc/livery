@@ -47,6 +47,19 @@ defmodule BenchPlug do
     conn |> put_resp_content_type("application/json") |> send_resp(200, ~s({"count":#{count}}))
   end
 
+  def call(%Plug.Conn{method: "POST", request_path: "/post1m"} = conn, _opts) do
+    {bytes, conn} = count_body(conn, 0)
+    conn |> put_resp_content_type("application/json") |> send_resp(200, ~s({"bytes":#{bytes}}))
+  end
+
+  defp count_body(conn, acc) do
+    case read_body(conn) do
+      {:ok, chunk, conn} -> {acc + byte_size(chunk), conn}
+      {:more, chunk, conn} -> count_body(conn, acc + byte_size(chunk))
+      {:error, _} -> {acc, conn}
+    end
+  end
+
   def call(%Plug.Conn{method: "GET", request_path: "/gzip"} = conn, _opts) do
     conn |> put_resp_content_type("application/json") |> send_resp(200, gzip_payload())
   end

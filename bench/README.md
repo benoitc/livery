@@ -20,8 +20,9 @@ whereas halting the VM mid-teardown logs spurious connection
 crashes.
 
 Options: `protocol` (`h1` | `h2` | `h3`, default `h1`),
+`server` (`livery` | `cowboy` | `roadrunner`, default `livery`),
 `workload` (`tiny` | `bytes1k` | `bytes10k` | `bytes100k` | `echo` |
-`form` | `gzip`, default `tiny`), `connections` (default 50),
+`form` | `gzip` | `post1m`, default `tiny`), `connections` (default 50),
 `duration_ms` (3000), `warmup_ms` (500), `port` (0 = ephemeral).
 `run_all/0,1` runs all three protocols and returns `[{Protocol, Metrics}]`.
 
@@ -57,12 +58,12 @@ Loopback, single host (Apple silicon); absolute numbers are
 host-specific. Use them only as a same-host before/after baseline,
 not as cross-environment targets.
 
-## Cross-server comparison (livery vs cowboy vs bandit)
+## Cross-server comparison (livery vs cowboy vs roadrunner vs bandit)
 
-`bench/compare.sh` benchmarks **livery**, **cowboy**, and **bandit** over
-HTTP/1.1 (cleartext) and HTTP/2 (over TLS, ALPN-negotiated - the way h2 is
-actually deployed), across a few realistic workloads rather than one
-static GET:
+`bench/compare.sh` benchmarks **livery**, **cowboy**, **roadrunner**,
+and **bandit** over HTTP/1.1 (cleartext) and HTTP/2 (over TLS,
+ALPN-negotiated - the way h2 is actually deployed), across a few
+realistic workloads rather than one static GET:
 
 | Workload | request | what it stresses |
 |---|---|---|
@@ -71,6 +72,7 @@ static GET:
 | `echo` | `POST /echo` | body read + decode + encode (the common API path) |
 | `form` | `POST /form` | 4 KiB `application/x-www-form-urlencoded` body decoded with `livery_ext:read_form/1` |
 | `gzip` | `GET /gzip` | 4 KiB JSON payload compressed through `{livery_compress, #{}}` |
+| `post1m` | `POST /post1m` | 1 MiB streaming POST body read chunk by chunk |
 
 The sized payloads are built once and served from a cache (not rebuilt per
 request), so the `bytes*` rows measure the response/write path rather than
@@ -79,17 +81,18 @@ request), so the `bytes*` rows measure the response/write path rather than
 Each server runs out of process on its own port and is driven by an
 external client ([`wrk`](https://github.com/wg/wrk) for H1,
 [`h2load`](https://nghttp2.org/documentation/h2load-howto.html) for H2),
-so all three are treated identically and the load generator never shares a
-VM with the server. Livery and cowboy boot under one BEAM (via
-`livery_bench:serve/3`); bandit boots under Elixir, pulling itself in with
-`Mix.install` on first run (needs network and a one-time compile). TLS uses
-the vendored self-signed test certs. The script prints a per-run line and a
-summary table per protocol.
+so all four are treated identically and the load generator never shares a
+VM with the server. Livery, cowboy, and roadrunner boot under one BEAM
+(via `livery_bench:serve/3`); bandit boots under Elixir, pulling itself
+in with `Mix.install` on first run (needs network and a one-time
+compile). TLS uses the vendored self-signed test certs. The script prints
+a per-run line and a summary table per protocol.
 
 ```
-bench/compare.sh                       # full matrix, 4 threads, 64 conns, 10s
+bench/compare.sh                                   # full matrix, 4t/64c/10s
+SERVERS="livery cowboy roadrunner" DUR=5 bench/compare.sh
 DUR=20 CONN=128 bench/compare.sh
-SWEEP=1 bench/compare.sh               # also a concurrency sweep (16/64/256/1024)
+SWEEP=1 bench/compare.sh                           # also a concurrency sweep (16/64/256/1024)
 ```
 
 Requires `wrk`, `h2load`, `elixir`, `rebar3`, and `curl` on the PATH.

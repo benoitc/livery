@@ -44,60 +44,96 @@ to get a strong tag computed over the bytes actually sent.
 """.
 -behaviour(livery_middleware).
 
+-include("livery.hrl").
+
 -export([call/3]).
 
 -define(DEFAULT_MIN_SIZE, 1024).
--define(DEFAULT_TYPES, [
-    <<"text/">>,
-    <<"application/json">>,
-    <<"application/javascript">>,
-    <<"application/xml">>,
-    <<"application/xhtml+xml">>,
-    <<"image/svg+xml">>,
-    <<"application/wasm">>,
-    <<"application/x-ndjson">>
-]).
 
 -doc "Compress the downstream response when the client accepts a codec.".
 -spec call(livery_req:req(), livery_middleware:next(), map() | undefined) ->
     livery_resp:resp().
 call(Req, Next, State) ->
     Resp = Next(Req),
-    case eligible(Resp, State) of
-        false ->
+    case inspect_response(Resp, State) of
+        ineligible ->
             Resp;
-        true ->
-            Resp1 = append_vary(<<"Accept-Encoding">>, <<"accept-encoding">>, Resp),
-            Accept = livery_req:header(<<"accept-encoding">>, Req, <<>>),
+        {ok, HasVary, HasStrongEtag, HasCL} ->
+            Accept = find_accept_encoding(Req#livery_req.headers),
             case choose(Accept, codecs(State)) of
                 identity ->
-                    Resp1;
+                    maybe_add_vary(HasVary, Resp);
                 {ok, Codec} ->
-                    apply_codec(Codec, Resp1);
+                    apply_codec(Codec, HasVary, HasStrongEtag, HasCL, Resp);
                 not_acceptable ->
-                    append_vary(
-                        <<"Accept-Encoding">>,
-                        <<"accept-encoding">>,
-                        livery_resp:text(406, <<"not acceptable">>)
-                    )
+                    #livery_resp{
+                        status = 406,
+                        headers = [
+                            {<<"vary">>, <<"Accept-Encoding">>},
+                            {<<"content-type">>, <<"text/plain; charset=utf-8">>}
+                        ],
+                        body = {full, <<"not acceptable">>}
+                    }
             end
+    end.
+
+-spec find_accept_encoding([{binary(), binary()}]) -> binary().
+find_accept_encoding(Headers) ->
+    case lists:keyfind(<<"accept-encoding">>, 1, Headers) of
+        {_, Value} -> Value;
+        false -> <<>>
     end.
 
 %%====================================================================
 %% Eligibility
 %%====================================================================
 
--spec eligible(livery_resp:resp(), map() | undefined) -> boolean().
-eligible(Resp, State) ->
-    not has_content_encoding(Resp) andalso
-        body_eligible(livery_resp:body(Resp), State) andalso
-        type_compressible(Resp, State).
+-spec inspect_response(livery_resp:resp(), map() | undefined) ->
+    ineligible | {ok, boolean(), boolean(), boolean()}.
+inspect_response(#livery_resp{body = Body, headers = Hs}, State) ->
+    case body_eligible(Body, State) of
+        false ->
+            ineligible;
+        true ->
+            scan_headers(Hs, State, undefined, false, false, false)
+    end.
 
--spec has_content_encoding(livery_resp:resp()) -> boolean().
-has_content_encoding(Resp) ->
-    lists:keymember(<<"content-encoding">>, 1, livery_resp:headers(Resp)).
+-spec scan_headers(
+    [{binary(), binary()}],
+    map() | undefined,
+    binary() | undefined,
+    boolean(),
+    boolean(),
+    boolean()
+) -> ineligible | {ok, boolean(), boolean(), boolean()}.
+scan_headers([], _State, undefined, _HasVary, _HasStrongEtag, _HasCL) ->
+    ineligible;
+scan_headers([], State, ContentType, HasVary, HasStrongEtag, HasCL) ->
+    case type_compressible(ContentType, State) of
+        true -> {ok, HasVary, HasStrongEtag, HasCL};
+        false -> ineligible
+    end;
+scan_headers([{<<"content-encoding">>, _} | _Rest], _State, _CT, _HasVary, _HasStrong, _HasCL) ->
+    ineligible;
+scan_headers([{<<"content-type">>, Value} | Rest], State, undefined, HasVary, HasStrong, HasCL) ->
+    scan_headers(Rest, State, Value, HasVary, HasStrong, HasCL);
+scan_headers([{<<"vary">>, Value} | Rest], State, CT, false, HasStrong, HasCL) ->
+    HasVary = lists:member(<<"accept-encoding">>, split_tokens(Value)),
+    scan_headers(Rest, State, CT, HasVary, HasStrong, HasCL);
+scan_headers([{<<"etag">>, Value} | Rest], State, CT, HasVary, false, HasCL) ->
+    scan_headers(Rest, State, CT, HasVary, is_strong_etag(Value), HasCL);
+scan_headers([{<<"content-length">>, _} | Rest], State, CT, HasVary, HasStrong, _HasCL) ->
+    scan_headers(Rest, State, CT, HasVary, HasStrong, true);
+scan_headers([_ | Rest], State, CT, HasVary, HasStrong, HasCL) ->
+    scan_headers(Rest, State, CT, HasVary, HasStrong, HasCL).
+
+-spec is_strong_etag(binary()) -> boolean().
+is_strong_etag(<<$", _/binary>>) -> true;
+is_strong_etag(_) -> false.
 
 -spec body_eligible(livery_resp:body(), map() | undefined) -> boolean().
+body_eligible({full, Body}, State) when is_binary(Body) ->
+    byte_size(Body) >= min_size(State);
 body_eligible({full, Body}, State) ->
     iolist_size(Body) >= min_size(State);
 body_eligible({chunked, _Producer}, _State) ->
@@ -105,25 +141,23 @@ body_eligible({chunked, _Producer}, _State) ->
 body_eligible(_Other, _State) ->
     false.
 
--spec type_compressible(livery_resp:resp(), map() | undefined) -> boolean().
-type_compressible(Resp, State) ->
-    case content_type(Resp) of
-        undefined ->
-            false;
-        Value ->
-            Norm = livery_ascii:media_type(Value),
-            lists:any(
-                fun(Prefix) -> is_prefix(Prefix, Norm) end,
-                types(State)
-            )
-    end.
+-spec type_compressible(binary(), map() | undefined) -> boolean().
+type_compressible(Value, #{types := Types}) ->
+    Norm = livery_ascii:media_type(Value),
+    lists:any(fun(Prefix) -> is_prefix(Prefix, Norm) end, Types);
+type_compressible(Value, _State) ->
+    is_default_compressible(livery_ascii:media_type(Value)).
 
--spec content_type(livery_resp:resp()) -> binary() | undefined.
-content_type(Resp) ->
-    case lists:keyfind(<<"content-type">>, 1, livery_resp:headers(Resp)) of
-        {_, Value} -> Value;
-        false -> undefined
-    end.
+-spec is_default_compressible(binary()) -> boolean().
+is_default_compressible(<<"text/", _/binary>>) -> true;
+is_default_compressible(<<"application/json", _/binary>>) -> true;
+is_default_compressible(<<"application/javascript", _/binary>>) -> true;
+is_default_compressible(<<"application/xml", _/binary>>) -> true;
+is_default_compressible(<<"application/xhtml+xml", _/binary>>) -> true;
+is_default_compressible(<<"image/svg+xml", _/binary>>) -> true;
+is_default_compressible(<<"application/wasm", _/binary>>) -> true;
+is_default_compressible(<<"application/x-ndjson", _/binary>>) -> true;
+is_default_compressible(_) -> false.
 
 -spec is_prefix(binary(), binary()) -> boolean().
 is_prefix(Prefix, Bin) when byte_size(Bin) >= byte_size(Prefix) ->
@@ -141,9 +175,14 @@ is_prefix(_Prefix, _Bin) ->
 choose(<<>>, _Codecs) ->
     identity;
 choose(Accept, Codecs) ->
-    case binary:match(Accept, [<<",">>, <<";">>]) of
-        nomatch -> choose_single(livery_ascii:normalize_token(Accept), Codecs);
-        _ -> choose_q(Accept, Codecs)
+    case binary:match(Accept, <<";">>) of
+        nomatch ->
+            case binary:match(Accept, <<",">>) of
+                nomatch -> choose_single(livery_ascii:normalize_token(Accept), Codecs);
+                _ -> choose_tokens(split_tokens(Accept), Codecs)
+            end;
+        _ ->
+            choose_q(Accept, Codecs)
     end.
 
 %% Fast path for a single coding token with no q-value (e.g. `gzip', `*').
@@ -158,6 +197,26 @@ choose_single(<<"*">>, []) ->
     identity;
 choose_single(Token, Codecs) ->
     find_codec(Token, Codecs).
+
+%% Fast path for comma-separated codings with no `;' q-values: every
+%% entry has q = 1.0, so server preference order decides.
+-spec choose_tokens([binary()], [module()]) -> {ok, module()} | identity.
+choose_tokens(_Tokens, []) ->
+    identity;
+choose_tokens(Tokens, [First | _] = Codecs) ->
+    case lists:member(<<"*">>, Tokens) of
+        true -> {ok, First};
+        false -> first_matching_codec(Codecs, Tokens)
+    end.
+
+-spec first_matching_codec([module()], [binary()]) -> {ok, module()} | identity.
+first_matching_codec([], _Tokens) ->
+    identity;
+first_matching_codec([Codec | Rest], Tokens) ->
+    case lists:member(livery_ascii:normalize_token(Codec:name()), Tokens) of
+        true -> {ok, Codec};
+        false -> first_matching_codec(Rest, Tokens)
+    end.
 
 -spec find_codec(binary(), [module()]) -> {ok, module()} | identity.
 find_codec(_Token, []) ->
@@ -262,50 +321,90 @@ fraction(Digits) ->
 %% Apply
 %%====================================================================
 
--spec apply_codec(module(), livery_resp:resp()) -> livery_resp:resp().
-apply_codec(Codec, Resp) ->
-    case livery_resp:body(Resp) of
-        {full, Body} -> apply_full(Codec, Body, Resp);
-        {chunked, Producer} -> apply_chunked(Codec, Producer, Resp)
-    end.
+-spec apply_codec(module(), boolean(), boolean(), boolean(), livery_resp:resp()) ->
+    livery_resp:resp().
+apply_codec(Codec, HasVary, HasStrong, HasCL, #livery_resp{body = {full, Body}} = Resp) ->
+    apply_full(Codec, Body, HasVary, HasStrong, HasCL, Resp);
+apply_codec(Codec, HasVary, HasStrong, HasCL, #livery_resp{body = {chunked, Producer}} = Resp) ->
+    apply_chunked(Codec, Producer, HasVary, HasStrong, HasCL, Resp).
 
--spec apply_full(module(), iodata(), livery_resp:resp()) -> livery_resp:resp().
-apply_full(Codec, Body, Resp) ->
+-spec apply_full(
+    module(), iodata(), boolean(), boolean(), boolean(), livery_resp:resp()
+) -> livery_resp:resp().
+apply_full(
+    Codec,
+    Body,
+    HasVary,
+    HasStrongEtag,
+    HasCL,
+    #livery_resp{headers = Hs0, trailers = Trailers} = Resp
+) ->
     Comp = to_binary(Codec:compress(Body)),
-    R1 = livery_resp:with_body({full, Comp}, weaken_etag(Resp)),
-    R2 = livery_resp:with_header(<<"content-encoding">>, Codec:name(), R1),
-    case livery_resp:trailers(Resp) of
-        undefined ->
-            livery_resp:with_header(
-                <<"content-length">>, integer_to_binary(byte_size(Comp)), R2
-            );
-        _Trailers ->
-            livery_resp:delete_header(<<"content-length">>, R2)
-    end.
+    Hs1 = coded_headers(Codec, Hs0, HasVary, HasStrongEtag, HasCL),
+    Hs2 =
+        case Trailers of
+            undefined -> [{<<"content-length">>, integer_to_binary(byte_size(Comp))} | Hs1];
+            _ -> Hs1
+        end,
+    Resp#livery_resp{headers = Hs2, body = {full, Comp}}.
 
 -spec to_binary(iodata()) -> binary().
 to_binary(B) when is_binary(B) -> B;
 to_binary(Io) -> iolist_to_binary(Io).
 
 -spec apply_chunked(
-    module(), fun((term()) -> ok | {error, term()}), livery_resp:resp()
+    module(),
+    fun((term()) -> ok | {error, term()}),
+    boolean(),
+    boolean(),
+    boolean(),
+    livery_resp:resp()
 ) -> livery_resp:resp().
-apply_chunked(Codec, Producer, Resp) ->
+apply_chunked(Codec, Producer, HasVary, HasStrongEtag, HasCL, #livery_resp{headers = Hs0} = Resp) ->
     Wrapped = fun(Emit) -> stream(Codec, Producer, Emit) end,
-    R1 = livery_resp:with_body({chunked, Wrapped}, weaken_etag(Resp)),
-    R2 = livery_resp:with_header(<<"content-encoding">>, Codec:name(), R1),
-    livery_resp:delete_header(<<"content-length">>, R2).
+    Hs1 = coded_headers(Codec, Hs0, HasVary, HasStrongEtag, HasCL),
+    Resp#livery_resp{headers = Hs1, body = {chunked, Wrapped}}.
+
+-spec coded_headers(module(), [{binary(), binary()}], boolean(), boolean(), boolean()) ->
+    [{binary(), binary()}].
+coded_headers(Codec, Hs0, HasVary, HasStrongEtag, HasCL) ->
+    Hs1 = rewrite_headers(Hs0, HasStrongEtag, HasCL),
+    add_vary_header(HasVary, [{<<"content-encoding">>, Codec:name()} | Hs1]).
 
 %% RFC 9110 8.8.1: a strong validator changes with the representation
-%% data, which the coding just changed.
--spec weaken_etag(livery_resp:resp()) -> livery_resp:resp().
-weaken_etag(Resp) ->
-    case [iolist_to_binary(V) || {<<"etag">>, V} <- livery_resp:headers(Resp)] of
-        [<<$", _/binary>> = Strong] ->
-            livery_resp:with_header(<<"etag">>, <<"W/", Strong/binary>>, Resp);
+%% data, which the coding just changed. Drop any old Content-Length so
+%% the compressed length replaces it cleanly.
+-spec rewrite_headers([{binary(), binary()}], boolean(), boolean()) -> [{binary(), binary()}].
+rewrite_headers(Hs, false, false) ->
+    Hs;
+rewrite_headers(Hs, HasStrongEtag, HasCL) ->
+    rewrite_headers_loop(Hs, HasStrongEtag, HasCL).
+
+-spec rewrite_headers_loop([{binary(), binary()}], boolean(), boolean()) ->
+    [{binary(), binary()}].
+rewrite_headers_loop([], _HasStrong, _HasCL) ->
+    [];
+rewrite_headers_loop([{<<"content-length">>, _} | Rest], HasStrong, true) ->
+    rewrite_headers_loop(Rest, HasStrong, true);
+rewrite_headers_loop([{<<"etag">>, V} | Rest], true, HasCL) ->
+    case to_binary(V) of
+        <<$", _/binary>> = Strong ->
+            [{<<"etag">>, <<"W/", Strong/binary>>} | rewrite_headers_loop(Rest, true, HasCL)];
         _ ->
-            Resp
-    end.
+            [{<<"etag">>, V} | rewrite_headers_loop(Rest, true, HasCL)]
+    end;
+rewrite_headers_loop([H | Rest], HasStrong, HasCL) ->
+    [H | rewrite_headers_loop(Rest, HasStrong, HasCL)].
+
+-spec maybe_add_vary(boolean(), livery_resp:resp()) -> livery_resp:resp().
+maybe_add_vary(true, Resp) ->
+    Resp;
+maybe_add_vary(false, #livery_resp{headers = Hs} = Resp) ->
+    Resp#livery_resp{headers = [{<<"vary">>, <<"Accept-Encoding">>} | Hs]}.
+
+-spec add_vary_header(boolean(), [{binary(), binary()}]) -> [{binary(), binary()}].
+add_vary_header(true, Hs) -> Hs;
+add_vary_header(false, Hs) -> [{<<"vary">>, <<"Accept-Encoding">>} | Hs].
 
 -spec stream(
     module(),
@@ -334,21 +433,6 @@ emit_compressed(Out, Emit) ->
 %% Vary
 %%====================================================================
 
--spec append_vary(binary(), binary(), livery_resp:resp()) -> livery_resp:resp().
-append_vary(Token, LToken, Resp) ->
-    case vary_present(LToken, livery_resp:headers(Resp)) of
-        true -> Resp;
-        false -> livery_resp:append_header(<<"vary">>, Token, Resp)
-    end.
-
--spec vary_present(binary(), [{binary(), binary()}]) -> boolean().
-vary_present(_LToken, []) ->
-    false;
-vary_present(LToken, [{<<"vary">>, Value} | Rest]) ->
-    lists:member(LToken, split_tokens(Value)) orelse vary_present(LToken, Rest);
-vary_present(LToken, [_ | Rest]) ->
-    vary_present(LToken, Rest).
-
 -spec split_tokens(binary()) -> [binary()].
 split_tokens(Value) ->
     [livery_ascii:normalize_token(P) || P <- binary:split(Value, <<",">>, [global])].
@@ -364,7 +448,3 @@ codecs(_) -> livery_codec:registered().
 -spec min_size(map() | undefined) -> non_neg_integer().
 min_size(#{min_size := Min}) -> Min;
 min_size(_) -> ?DEFAULT_MIN_SIZE.
-
--spec types(map() | undefined) -> [binary()].
-types(#{types := Types}) -> Types;
-types(_) -> ?DEFAULT_TYPES.

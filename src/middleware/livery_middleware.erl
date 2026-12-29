@@ -32,6 +32,8 @@ transform the response after, or both.
     wrap/1,
     after_emit/1,
     with_emit_hooks/1,
+    enter_emit_hooks/0,
+    leave_emit_hooks/1,
     capture_context/1,
     adopt_context/1
 ]).
@@ -170,14 +172,24 @@ after_emit(Fun) when is_function(Fun, 0) ->
 %% raises, latest first.
 -spec with_emit_hooks(fun(() -> R)) -> R.
 with_emit_hooks(Fun) ->
-    Outer = put(?EMIT_HOOKS, []),
+    Outer = enter_emit_hooks(),
     try
         Fun()
     after
-        Hooks = get(?EMIT_HOOKS),
-        restore(Outer),
-        run_hooks(Hooks)
+        leave_emit_hooks(Outer)
     end.
+
+-doc false.
+-spec enter_emit_hooks() -> term().
+enter_emit_hooks() ->
+    put(?EMIT_HOOKS, []).
+
+-doc false.
+-spec leave_emit_hooks(term()) -> ok.
+leave_emit_hooks(Outer) ->
+    Hooks = get(?EMIT_HOOKS),
+    restore(Outer),
+    run_hooks(Hooks).
 
 -spec run_hooks([fun(() -> term())]) -> ok.
 run_hooks([]) ->

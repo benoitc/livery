@@ -220,9 +220,9 @@ loop(
         {Tag, Key, Event} ->
             loop(event(Classify(Event), T));
         {'DOWN', CMRef, process, Conn, Reason} ->
-            %% Connection gone: the client left. Keep looping, to serve
-            %% callbacks registered late, until the worker exits.
-            loop(fire(T, {connection_closed, Reason}));
+            %% Connection gone: unblock any unfinished body reader and keep
+            %% looping, to serve callbacks registered late, until the worker exits.
+            loop(conn_down(T, Reason));
         {livery_local_reset, DiscRef} ->
             %% The worker is resetting the stream itself (see
             %% livery_disconnect:local_reset/0); its echo is not a disconnect.
@@ -256,7 +256,7 @@ loop_stream(T, StreamId, Tag, Key, Conn) ->
         {Tag, Key, {stop_sending, StreamId, ErrorCode}} ->
             loop_stream(event({stop_sending, ErrorCode}, T), StreamId, Tag, Key, Conn);
         {'DOWN', CMRef, process, Conn, Reason} ->
-            loop_stream(fire(T, {connection_closed, Reason}), StreamId, Tag, Key, Conn);
+            loop_stream(conn_down(T, Reason), StreamId, Tag, Key, Conn);
         {livery_local_reset, DiscRef} ->
             loop_stream(T#t{fired = true}, StreamId, Tag, Key, Conn);
         {livery_on_disconnect, DiscRef, Fun} ->
@@ -323,6 +323,14 @@ send(#t{worker = Worker, body_ref = BodyRef}, Msg) ->
 -spec fire(state(), term()) -> state().
 fire(#t{fired = Fired, worker = Worker, disc_ref = DiscRef, callbacks = Cbs} = T, Reason) ->
     T#t{fired = livery_disconnect:fire_once(Fired, Worker, DiscRef, Reason, Cbs)}.
+
+-spec conn_down(state(), term()) -> state().
+conn_down(#t{body = {accepting, _}} = T, Reason) ->
+    Notice = {connection_closed, Reason},
+    send(T, {reset, Notice}),
+    fire(T#t{body = finished}, Notice);
+conn_down(T, Reason) ->
+    fire(T, {connection_closed, Reason}).
 
 %% The handler read `Bytes' of body: return that credit to the wire
 %% library once accumulated demand reaches `credit_threshold' (half the

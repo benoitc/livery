@@ -34,6 +34,7 @@
     error_500_on_crash/1,
     sse_crash_resets_stream/1,
     cancel_on_client_disconnect/1,
+    body_read_infinity_unblocks_on_connection_close/1,
     send_to_gone_client_is_closed/1,
     disconnect_mid_response_is_quiet/1,
     peer_on_request_tcp/1,
@@ -69,6 +70,7 @@ all() ->
         error_500_on_crash,
         sse_crash_resets_stream,
         cancel_on_client_disconnect,
+        body_read_infinity_unblocks_on_connection_close,
         send_to_gone_client_is_closed,
         disconnect_mid_response_is_quiet,
         peer_on_request_tcp,
@@ -286,6 +288,33 @@ cancel_on_client_disconnect(Config) ->
     after 5000 -> ct:fail(cancel_callback_not_run)
     end.
 
+%% A handler blocked in livery_body:read(Reader, infinity) behind
+%% livery_timeout unblocks promptly when the TCP client closes mid-body.
+body_read_infinity_unblocks_on_connection_close(Config) ->
+    Port = ?config(port, Config),
+    {ok, Sock} = gen_tcp:connect("127.0.0.1", Port, [binary, {active, false}], 5000),
+    ok = gen_tcp:send(Sock, <<
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n"
+    >>),
+    receive
+        handler_ready -> ok
+    after 5000 -> ct:fail(handler_did_not_start)
+    end,
+    ok = gen_tcp:close(Sock),
+    receive
+        {body_result, {error, {client_reset, _}, _}} -> ok;
+        {body_result, Other} -> ct:fail({unexpected_body_result, Other})
+    after 3000 -> ct:fail(body_read_infinity_hung_on_h1_close)
+    end,
+    receive
+        cancelled -> ok
+    after 3000 -> ct:fail(cancel_callback_not_run)
+    end,
+    receive
+        cancelled -> ct:fail(duplicate_cancel_callback)
+    after 100 -> ok
+    end.
+
 %% A send to a connection whose process has died returns {error, closed}
 %% rather than letting the gen_statem:call noproc exit propagate.
 send_to_gone_client_is_closed(_Config) ->
@@ -432,7 +461,10 @@ early_hints_before_response(Config) ->
 %% Handlers
 %%====================================================================
 
-stack_for(_TC) -> [].
+stack_for(body_read_infinity_unblocks_on_connection_close) ->
+    [{livery_timeout, #{after_ms => 10000}}];
+stack_for(_TC) ->
+    [].
 
 %% Small ceiling for the over-size case; default for everything else.
 max_body_for(body_ceiling_rejects_oversize) -> 64;
@@ -571,6 +603,15 @@ handler_for(cancel_on_client_disconnect) ->
         {stream, Reader} = livery_req:body(R),
         _ = livery_body:read_all(Reader, 10000),
         livery_resp:text(200, <<"done">>)
+    end;
+handler_for(body_read_infinity_unblocks_on_connection_close) ->
+    Test = self(),
+    fun(R) ->
+        ok = livery_req:on_disconnect(R, fun() -> Test ! cancelled end),
+        Test ! handler_ready,
+        {stream, Reader} = livery_req:body(R),
+        Test ! {body_result, livery_body:read(Reader, infinity)},
+        livery_resp:empty(499)
     end.
 
 %%====================================================================

@@ -48,7 +48,8 @@
     oversize_open_upload_delivers_413/1,
     bodyless_get_reads_eof/1,
     large_full_response/1,
-    custom_connection_handler_preserves_peer/1
+    custom_connection_handler_preserves_peer/1,
+    peer_updates_after_migration/1
 ]).
 
 %%====================================================================
@@ -83,7 +84,8 @@ all() ->
         oversize_open_upload_delivers_413,
         bodyless_get_reads_eof,
         large_full_response,
-        custom_connection_handler_preserves_peer
+        custom_connection_handler_preserves_peer,
+        peer_updates_after_migration
     ].
 
 init_per_suite(Config) ->
@@ -397,6 +399,51 @@ custom_connection_handler_preserves_peer(Config) ->
     after 2000 -> ct:fail(custom_connection_handler_not_called)
     end.
 
+%% RFC 9000 Section 9: after a QUIC connection migrates to a new client
+%% address/port on the same connection, livery_req:peer/1 on subsequent
+%% requests must reflect the migrated peer address, not the initial one.
+peer_updates_after_migration(Config) ->
+    Port = ?config(port, Config),
+    {ok, Conn} = quic_h3:connect(<<"localhost">>, Port, #{verify => verify_none, sync => true}),
+    try
+        QuicConn = quic_h3:get_quic_conn(Conn),
+        {ok, {_, ClientPortBefore}} = quic:sockname(QuicConn),
+        {200, _, BodyBefore, _} = get_on_conn(Conn, <<"/before">>),
+        PortBefore = binary_to_integer(BodyBefore),
+        ?assertEqual(ClientPortBefore, PortBefore),
+        ok = migrate_when_ready(QuicConn, 40),
+        {ok, {_, ClientPortAfter}} = quic:sockname(QuicConn),
+        ?assertNotEqual(ClientPortBefore, ClientPortAfter),
+        {200, _, BodyAfter, _} = get_on_conn(Conn, <<"/after">>),
+        PortAfter = binary_to_integer(BodyAfter),
+        ?assertEqual(ClientPortAfter, PortAfter)
+    after
+        catch quic_h3:close(Conn)
+    end.
+
+migrate_when_ready(_QuicConn, 0) ->
+    ct:fail(migration_never_got_spare_cid);
+migrate_when_ready(QuicConn, Tries) ->
+    case quic:migrate(QuicConn) of
+        ok ->
+            ok;
+        {error, no_available_connection_id} ->
+            timer:sleep(25),
+            migrate_when_ready(QuicConn, Tries - 1);
+        Other ->
+            ct:fail({migrate_failed, Other})
+    end.
+
+get_on_conn(Conn, Path) ->
+    Headers = [
+        {<<":method">>, <<"GET">>},
+        {<<":path">>, Path},
+        {<<":scheme">>, <<"https">>},
+        {<<":authority">>, <<"localhost">>}
+    ],
+    {ok, StreamId} = quic_h3:request(Conn, Headers, #{end_stream => true}),
+    collect_response(Conn, StreamId, undefined, [], [], undefined).
+
 %% The handler crashes after its first event. The response has started,
 %% so it cannot become a 500: the stream is reset (RFC 9114 section
 %% 4.1.1) and no second response is written on it.
@@ -498,6 +545,11 @@ handler_for(TC) when
                     iolist_to_binary(io_lib:format("~p", [Other]))
             end,
         livery_resp:text(200, Body)
+    end;
+handler_for(peer_updates_after_migration) ->
+    fun(R) ->
+        {_IP, PeerPort} = livery_req:peer(R),
+        livery_resp:text(200, integer_to_binary(PeerPort))
     end;
 handler_for(large_full_response) ->
     Body = binary:copy(<<"z">>, 131072),

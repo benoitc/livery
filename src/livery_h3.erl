@@ -7,7 +7,9 @@ handler. Each accepted QUIC connection spawns one owner process running
 `livery_conn_translator` (`handler => none`, `request_end_stream => true`),
 which:
 
-1. Caches the `quic` connection pid and peer address once per connection.
+1. Caches the immutable `quic` connection pid once per connection and
+   reads the current peer address per request so QUIC connection
+   migration and NAT rebinding (RFC 9000 Section 9) are reflected.
 2. Builds a `#livery_req{}` and spawns one `livery_req_proc` worker for
    each inbound request (skipping body messages when `END_STREAM` arrived
    with `HEADERS`).
@@ -581,8 +583,8 @@ quic_opts(Opts) ->
         error -> QuicOpts2
     end.
 
-%% Cache `QuicConn' and the peer address once per accepted QUIC connection
-%% and run one `livery_conn_translator' per connection (`handler => none`,
+%% Cache `QuicConn' once per accepted QUIC connection and run one
+%% `livery_conn_translator' per connection (`handler => none`,
 %% `request_end_stream => true') so requests spawn only the worker process
 %% and skip per-request `set_stream_handler/4' calls. Composes with any
 %% caller-supplied `connection_handler': when that callback provides an
@@ -608,7 +610,6 @@ apply_conn_overrides(Overrides, BaseCtx, QuicConn) ->
         false ->
             ConnCtx = BaseCtx#{
                 quic_conn => QuicConn,
-                peer => quic_peer(QuicConn),
                 forward_other => maps:get(owner, Overrides, undefined)
             },
             Owner = spawn_conn_owner(QuicConn, ConnCtx),
@@ -671,7 +672,7 @@ build_conn_request(
     Method,
     Path,
     Headers,
-    #{quic_conn := QuicConn, peer := Peer, wants_client_cert := WantsCert}
+    #{quic_conn := QuicConn, wants_client_cert := WantsCert}
 ) ->
     {RawPath, RawQuery} = livery_translator:split_query(
         livery_translator:request_target(Method, Path, Headers)
@@ -688,7 +689,9 @@ build_conn_request(
         adapter = ?MODULE,
         stream = {Conn, StreamId},
         engine_pid = Conn,
-        peer = Peer,
+        %% RFC 9000 Section 9: a QUIC peer can migrate or rebind NAT at any
+        %% time, so read the current peer from the cached `QuicConn'.
+        peer = quic_peer(QuicConn),
         %% HTTP/3 always runs over TLS, so the map is always there.
         tls = req_tls(QuicConn, WantsCert)
     },

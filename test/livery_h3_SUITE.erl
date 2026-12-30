@@ -49,7 +49,10 @@
     bodyless_get_reads_eof/1,
     large_full_response/1,
     custom_connection_handler_preserves_peer/1,
-    peer_updates_after_migration/1
+    peer_updates_after_migration/1,
+    custom_owner_receives_requests_and_events_in_order/1,
+    custom_owner_death_closes_connection/1,
+    custom_handler_override_preserves_default_request_shape/1
 ]).
 
 %%====================================================================
@@ -85,7 +88,10 @@ all() ->
         bodyless_get_reads_eof,
         large_full_response,
         custom_connection_handler_preserves_peer,
-        peer_updates_after_migration
+        peer_updates_after_migration,
+        custom_owner_receives_requests_and_events_in_order,
+        custom_owner_death_closes_connection,
+        custom_handler_override_preserves_default_request_shape
     ].
 
 init_per_suite(Config) ->
@@ -444,6 +450,139 @@ get_on_conn(Conn, Path) ->
     {ok, StreamId} = quic_h3:request(Conn, Headers, #{end_stream => true}),
     collect_response(Conn, StreamId, undefined, [], [], undefined).
 
+%% A connection_handler returning #{owner => Pid} receives connection events
+%% and 5-tuple request notifications in arrival order without receiving HTTP
+%% request bodies (including for POSTs whose handler returns early).
+custom_owner_receives_requests_and_events_in_order(Config) ->
+    Port = ?config(port, Config),
+    {ok, Conn} = quic_h3:connect(<<"localhost">>, Port, #{verify => verify_none, sync => true}),
+    Owner =
+        receive
+            {custom_owner, Pid} -> Pid
+        after 3000 -> ct:fail(no_custom_owner_started)
+        end,
+    try
+        ?assertMatch({200, _, <<"/r1">>, _}, get_on_conn(Conn, <<"/r1">>)),
+        ?assertMatch({200, _, <<"/r2">>, _}, get_on_conn(Conn, <<"/r2">>)),
+        ?assertMatch({200, _, <<"/r3">>, _}, get_on_conn(Conn, <<"/r3">>)),
+        ?assertMatch({200, _, <<"post-body">>, _}, post_on_conn(Conn, <<"/p1">>, <<"post-body">>)),
+        %% Handler returns early without reading the body on /early.
+        ?assertMatch({200, _, <<"early">>, _}, post_on_conn(Conn, <<"/early">>, <<"ignored-body">>))
+    after
+        catch quic_h3:close(Conn)
+    end,
+    Events = await_owner_closed(Owner, 5000),
+    ?assert(lists:member(connected, Events)),
+    Requests = [E || E <- Events, is_tuple(E), element(1, E) =:= request],
+    ?assertEqual(5, length(Requests)),
+    %% Exact 5-tuple shape ({request, StreamId, Method, Path, Headers}).
+    ?assertEqual(
+        [
+            {<<"GET">>, <<"/r1">>},
+            {<<"GET">>, <<"/r2">>},
+            {<<"GET">>, <<"/r3">>},
+            {<<"POST">>, <<"/p1">>},
+            {<<"POST">>, <<"/early">>}
+        ],
+        [{M, P} || {request, _Sid, M, P, _Hs} <- Requests]
+    ),
+    %% HTTP request bodies must never leak to the custom owner.
+    DataEvents = [E || E <- Events, is_tuple(E), element(1, E) =:= data],
+    ?assertEqual([], DataEvents),
+    %% connected must precede the first request, and closed must follow the last.
+    ?assertMatch({connected, {request, _, _, <<"/r1">>, _}}, {hd(Events), hd(Requests)}),
+    ?assertMatch({closed, _}, lists:last(Events)),
+    Owner ! stop.
+
+%% When a custom owner returned by connection_handler dies, the HTTP/3
+%% connection closes promptly (matching quic_h3's own owner_monitor contract).
+custom_owner_death_closes_connection(Config) ->
+    Port = ?config(port, Config),
+    {ok, Conn} = quic_h3:connect(<<"localhost">>, Port, #{verify => verify_none, sync => true}),
+    Owner =
+        receive
+            {custom_owner, Pid} -> Pid
+        after 3000 -> ct:fail(no_custom_owner_started)
+        end,
+    try
+        ?assertMatch({200, _, <<"ok">>, _}, get_on_conn(Conn, <<"/alive">>)),
+        exit(Owner, kill),
+        await_h3_closed(Conn, 5000)
+    after
+        catch quic_h3:close(Conn)
+    end.
+
+%% A connection_handler returning #{handler => Fun, owner => Pid} takes over
+%% dispatch completely and keeps quic_h3's default 5-tuple request shape.
+custom_handler_override_preserves_default_request_shape(Config) ->
+    Port = ?config(port, Config),
+    {ok, Conn} = quic_h3:connect(<<"localhost">>, Port, #{verify => verify_none, sync => true}),
+    Owner =
+        receive
+            {custom_owner, Pid} -> Pid
+        after 3000 -> ct:fail(no_custom_owner_started)
+        end,
+    try
+        ?assertMatch({200, _, <<"custom-handler">>, _}, get_on_conn(Conn, <<"/override">>))
+    after
+        catch quic_h3:close(Conn)
+    end,
+    Events = await_owner_closed(Owner, 5000),
+    Requests = [E || E <- Events, is_tuple(E), element(1, E) =:= request],
+    ?assertMatch([{request, _, <<"GET">>, <<"/override">>, _}], Requests),
+    Owner ! stop.
+
+post_on_conn(Conn, Path, Body) ->
+    Headers = [
+        {<<":method">>, <<"POST">>},
+        {<<":path">>, Path},
+        {<<":scheme">>, <<"https">>},
+        {<<":authority">>, <<"localhost">>},
+        {<<"content-length">>, integer_to_binary(byte_size(Body))}
+    ],
+    {ok, StreamId} = quic_h3:request(Conn, Headers, #{end_stream => false}),
+    ok = quic_h3:send_data(Conn, StreamId, Body, true),
+    collect_response(Conn, StreamId, undefined, [], [], undefined).
+
+spawn_event_owner(Test) ->
+    spawn(fun() -> event_owner_loop(Test, []) end).
+
+event_owner_loop(Test, Acc) ->
+    receive
+        {quic_h3, _Conn, {closed, _} = Ev} ->
+            Acc1 = [Ev | Acc],
+            Test ! {owner_closed, self(), lists:reverse(Acc1)},
+            event_owner_loop(Test, Acc1);
+        {quic_h3, _Conn, Ev} ->
+            event_owner_loop(Test, [Ev | Acc]);
+        {get_events, From} ->
+            From ! {owner_events, self(), lists:reverse(Acc)},
+            event_owner_loop(Test, Acc);
+        stop ->
+            ok
+    end.
+
+await_owner_closed(Owner, Timeout) ->
+    receive
+        {owner_closed, Owner, Events} -> Events
+    after Timeout ->
+        Owner ! {get_events, self()},
+        Got =
+            receive
+                {owner_events, Owner, Evs} -> Evs
+            after 500 -> []
+            end,
+        ct:fail({owner_did_not_receive_closed, Got})
+    end.
+
+await_h3_closed(Conn, Timeout) ->
+    receive
+        {quic_h3, Conn, {closed, _}} -> ok;
+        {quic_h3, Conn, _Other} -> await_h3_closed(Conn, Timeout)
+    after Timeout ->
+        ct:fail(h3_connection_did_not_close_on_owner_death)
+    end.
+
 %% The handler crashes after its first event. The response has started,
 %% so it cannot become a 500: the stream is reset (RFC 9114 section
 %% 4.1.1) and no second response is written on it.
@@ -504,6 +643,38 @@ opts_for(custom_connection_handler_preserves_peer) ->
             #{}
         end
     };
+opts_for(TC) when
+    TC =:= custom_owner_receives_requests_and_events_in_order;
+    TC =:= custom_owner_death_closes_connection
+->
+    Test = self(),
+    #{
+        connection_handler => fun(_QuicConn) ->
+            Owner = spawn_event_owner(Test),
+            Test ! {custom_owner, Owner},
+            #{owner => Owner}
+        end
+    };
+opts_for(custom_handler_override_preserves_default_request_shape) ->
+    Test = self(),
+    #{
+        connection_handler => fun(_QuicConn) ->
+            Owner = spawn_event_owner(Test),
+            Test ! {custom_owner, Owner},
+            #{
+                owner => Owner,
+                handler => fun(Conn, StreamId, _M, _P, _Hs) ->
+                    ok = quic_h3:respond(
+                        Conn,
+                        StreamId,
+                        200,
+                        [{<<"content-type">>, <<"text/plain">>}],
+                        <<"custom-handler">>
+                    )
+                end
+            }
+        end
+    };
 opts_for(_TC) ->
     #{}.
 
@@ -546,6 +717,24 @@ handler_for(TC) when
             end,
         livery_resp:text(200, Body)
     end;
+handler_for(custom_owner_receives_requests_and_events_in_order) ->
+    fun(R) ->
+        case livery_req:path(R) of
+            <<"/p1">> ->
+                {stream, Reader} = livery_req:body(R),
+                {ok, Body, _} = livery_body:read_all(Reader, 5000),
+                livery_resp:text(200, Body);
+            <<"/early">> ->
+                livery_resp:text(200, <<"early">>);
+            Path ->
+                livery_resp:text(200, Path)
+        end
+    end;
+handler_for(TC) when
+    TC =:= custom_owner_death_closes_connection;
+    TC =:= custom_handler_override_preserves_default_request_shape
+->
+    fun(_) -> livery_resp:text(200, <<"ok">>) end;
 handler_for(peer_updates_after_migration) ->
     fun(R) ->
         {_IP, PeerPort} = livery_req:peer(R),

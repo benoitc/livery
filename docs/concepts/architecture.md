@@ -130,18 +130,19 @@ The choices below follow from them.
 crash: it runs in its own worker, so a slow handler never stalls the
 listener and a crash becomes a `500` without touching anything else.
 
-**The translator.** `livery_translator` sits between the wire library
-and the worker (inline in the connection loop on HTTP/1.1, and in a
-per-stream process on HTTP/2 and HTTP/3). It turns the library's events
-into the `{livery_body, Ref, _}` messages the body reader understands,
-so neither your handler nor `livery_body` ever sees a protocol-specific
-message (rule 3). It enforces `max_body` before the bytes reach the
-worker's mailbox, gives flow-control credit back to the library as the
-handler reads (rule 4), and notices a disconnect while the handler is
-busy in your code. Keeping all of that out of the worker also means a
-handler free to `receive` cannot swallow a wire message by accident.
-`livery_translator` is shared by the three adapters, so body limits and
-disconnects behave the same everywhere.
+**The translator.** `livery_translator` (inline in the connection loop on
+HTTP/1.1) and `livery_conn_translator` (one multiplexed loop per
+connection on HTTP/2 and HTTP/3) sit between the wire library and the
+worker. They turn the library's events into the `{livery_body, Ref, _}`
+messages the body reader understands, so neither your handler nor
+`livery_body` ever sees a protocol-specific message (rule 3). They
+enforce `max_body` before the bytes reach the worker's mailbox, give
+flow-control credit back to the library as the handler reads (rule 4),
+and notice a disconnect while the handler is busy in your code. Keeping
+all of that out of the worker also means a handler free to `receive`
+cannot swallow a wire message by accident. Sharing this translation layer
+across the three adapters keeps body limits and disconnects consistent
+everywhere.
 
 **An admission counter, not a supervisor.** `livery_req_sup` owns the
 lock-free counter of requests in flight and a pool of per-scheduler

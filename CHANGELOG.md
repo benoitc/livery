@@ -9,28 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Updated `h2` to `0.22.0`. `livery_h2` now runs one shared
-  per-connection translator inside `h2`'s connection loop
-  (`connection_handler` and `request_end_stream`), cutting HTTP/2
-  dispatch from two processes and two connection calls per request down
-  to one worker process and one response call while caching peer and
-  TLS client-certificate metadata once per connection.
+- Livery now uses `h2` 0.22.0, `quic` 3.6.0, `webtransport` 0.5.18,
+  and `hackney` 4.15.2.
+- HTTP/2 and HTTP/3 now run one shared per-connection translator
+  (`livery_conn_translator`) instead of spawning a translator process
+  and registering a stream handler for every request. Dispatch drops
+  to one worker process per request, requests with no body skip empty
+  body messages, and connection metadata is cached once per connection.
 - HTTP/3 full responses up to 64 KiB now send headers and body in one
-  call (`quic_h3:respond/5`), and `livery_h3` caches the QUIC connection
-  and peer address per connection and skips per-request client-certificate
-  lookups when client authentication is not configured.
-- Single-chunk request bodies now arrive in one message instead of a data
-  chunk followed by an end-of-stream message, reducing work on small POST
-  requests across all protocols.
+  call, and `livery_h3` skips per-request client-certificate lookups
+  when client authentication is not configured.
+- Single-chunk request bodies now arrive in one message instead of a
+  data chunk followed by an end-of-stream message, reducing work on
+  small POST requests across all protocols.
 - Parameterized and wildcard route matching walks the path in a single
   pass without allocating a segment list, and `livery:router_handler/1,2`
   pre-compiles per-route middleware stacks once at startup.
 - `livery_compress` scans and updates response headers in a single pass
-  and fast-paths comma-separated `Accept-Encoding` headers without
-  q-values, cutting middleware overhead on compressed responses.
-- `livery_h2` strips leading pseudo-headers without copying and
-  reversing the regular request header list, and `livery_req_proc` avoids
-  a per-request emit-hook closure allocation.
+  and takes a fast path for comma-separated `Accept-Encoding` headers
+  without q-values, cutting middleware overhead on compressed responses.
+- `livery_h2` strips leading pseudo-headers without copying the regular
+  header list, and `livery_req_proc` avoids a per-request emit-hook
+  closure allocation.
 
 ## [0.18.1] - 2026-12-29
 

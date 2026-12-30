@@ -37,16 +37,15 @@ client                  adapter                 worker              handler
 
 ## Steps in detail
 
-1. The wire library decodes a request and calls the adapter's inbound
-   callback (inline in the connection loop on HTTP/1.1, and in a
-   per-stream process on HTTP/2 and HTTP/3) with the method, path,
-   headers, and a stream handle.
-2. The adapter builds an initial request value and calls
-   `livery_translator:serve/2`, which calls
+1. The wire library decodes a request and hands it to the connection's
+   translator (inline in `h1_server` via `livery_translator:serve/2` on
+   HTTP/1.1, or the per-connection `livery_conn_translator` loop on
+   HTTP/2 and HTTP/3) with the method, path, headers, and a stream
+   handle.
+2. The adapter builds an initial request value and the translator calls
    `livery_req_sup:start_request/1` with the adapter, stream, request,
-   middleware stack, and handler. That calling process then acts as the
-   request's translator, passing the body on to the worker until the
-   worker exits.
+   middleware stack, and handler. The translator then passes body chunks
+   on to the worker until the worker exits.
 3. `start_request/1` admits the request against the concurrency cap and,
    if there is room, spawns a `livery_req_proc` worker directly with
    `proc_lib:spawn_opt` (not a supervised child; see the note below). The
@@ -77,6 +76,7 @@ The body reaches the worker's mailbox as these messages:
 
 ```text
 {livery_body, Ref, {data, IoData}}
+{livery_body, Ref, {data_eof, IoData}}
 {livery_body, Ref, {trailers, [{Name, Value}]}}
 {livery_body, Ref, eof}
 {livery_body, Ref, {reset, Reason}}
@@ -101,8 +101,8 @@ own worker and moved on.
 ## Cancellation
 
 When the client resets the stream or drops the connection, the wire
-library tells the adapter, and the adapter's per-stream translator
-notifies the worker. Two things happen: the worker is sent a
+library tells the adapter, and the translator notifies the worker. Two
+things happen: the worker is sent a
 `{livery_disconnect, Ref, Reason}` message (match it with
 `livery_req:disconnect_tag/0`) so a handler parked in a `receive` wakes
 up, and any callbacks registered with `livery_req:on_disconnect/2` run. A

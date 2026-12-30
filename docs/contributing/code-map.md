@@ -48,16 +48,16 @@ adapter gives its wire library at `start/3`. Read
 
 ## The request worker
 
-Two roles per request: the translator (inline in `h1_server` on
-HTTP/1.1, its own process on HTTP/2 and HTTP/3) turns wire events into
-body messages and enforces `max_body`; the worker runs middleware and
-the handler. Execution enters at `livery_translator:serve/2`. Read
+Two roles per request: the translator (`livery_translator` inline in
+`h1_server` on HTTP/1.1, and the per-connection `livery_conn_translator`
+on HTTP/2 and HTTP/3) turns wire events into body messages and enforces
+`max_body`; the worker runs middleware and the handler. Read
 [Request lifecycle](../concepts/request-lifecycle.md) and "Design
 decisions" in [Architecture](../concepts/architecture.md).
 
 | Modules | Tests |
 |---|---|
-| `livery_translator`, `livery_req_proc`, `livery_req_sup` (an admission counter, not a supervisor), `livery_body`, `livery_disconnect`, `livery_send_retry` | one `_tests` file per module, plus `livery_parity_SUITE` |
+| `livery_translator`, `livery_conn_translator`, `livery_req_proc`, `livery_req_sup` (an admission counter, not a supervisor), `livery_body`, `livery_disconnect`, `livery_send_retry` | one `_tests` file per module, plus `livery_parity_SUITE` |
 
 ## Request and response values
 

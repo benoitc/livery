@@ -259,16 +259,19 @@ in-flight, then stop).
 
 ### Per-request worker model
 
-`h1` runs the adapter's handler fun inline inside `h1_server`
-(`handler_mode => inline`), while `h2` and `quic_h3` spawn a process per
-request. In that process, `livery_translator:serve/2` asks
+Every protocol spawns one `livery_req_proc` worker per request via
 `livery_req_sup` (an admission counter with per-scheduler monitor
-shards, not a supervisor) to start a `livery_req_proc` worker with
-`proc_lib:spawn_opt`, then acts as the request's translator: it turns
-the library's `{h1,_}` / `{h2,_}` / `{quic_h3,_}` events into
-`{livery_body, Ref, _}` messages, enforces `max_body`, returns batched
-flow-control credit as the handler reads, and fires the disconnect
-notice, until the worker exits. Middleware and the handler run in the
+shards, not a supervisor), started with `proc_lib:spawn_opt`. On
+HTTP/1.1, `h1` runs `livery_translator:serve/2` inline inside
+`h1_server` (`handler_mode => inline`). On HTTP/2 and HTTP/3, a single
+per-connection `livery_conn_translator` loop (`h2` `connection_handler`,
+`quic_h3` `handler => none` with `request_end_stream => true`) tracks
+all active streams on that connection. Both translators turn wire
+events into `{livery_body, Ref, _}` messages (collapsing a final
+non-empty chunk into `{data_eof, Chunk}`, and skipping body messages
+when `END_STREAM` arrived with headers), enforce `max_body`, return
+batched flow-control credit as the handler reads, and fire disconnect
+notices until the worker exits. Middleware and the handler run in the
 worker, which may block/`receive` (the `cowboy_loop` analogue). The
 reasons are in `docs/concepts/architecture.md`, "Design decisions".
 

@@ -35,6 +35,7 @@
     response_with_trailers/1,
     cancel_on_connection_close/1,
     body_read_infinity_unblocks_on_connection_close/1,
+    concurrent_uploads_with_one_stream_reset/1,
     cancelled_requests_leave_no_worker/1,
     slow_reader_holds_client_back/1,
     send_to_gone_client_is_closed/1,
@@ -64,6 +65,7 @@ all() ->
         response_with_trailers,
         cancel_on_connection_close,
         body_read_infinity_unblocks_on_connection_close,
+        concurrent_uploads_with_one_stream_reset,
         cancelled_requests_leave_no_worker,
         slow_reader_holds_client_back,
         send_to_gone_client_is_closed,
@@ -342,6 +344,20 @@ handler_for(body_read_infinity_unblocks_on_connection_close) ->
         Test ! {body_result, livery_body:read(Reader, infinity)},
         livery_resp:empty(499)
     end;
+handler_for(concurrent_uploads_with_one_stream_reset) ->
+    Test = self(),
+    fun(R) ->
+        Path = livery_req:path(R),
+        Test ! {ready, Path},
+        {stream, Reader} = livery_req:body(R),
+        case livery_body:read_all(Reader, 5000) of
+            {ok, Bytes, _} ->
+                livery_resp:text(200, Bytes);
+            {error, Reason, _} ->
+                Test ! {upload_reset, Path, Reason},
+                livery_resp:empty(499)
+        end
+    end;
 %% Cases that exercise the adapter directly (no listener traffic).
 handler_for(_TC) ->
     fun(_R) -> livery_resp:text(200, <<"ok">>) end.
@@ -463,6 +479,50 @@ body_read_infinity_unblocks_on_connection_close(Config) ->
     receive
         cancelled -> ct:fail(duplicate_cancel_callback)
     after 100 -> ok
+    end,
+    await_in_flight(Before, 2000).
+
+%% Two concurrent H2 uploads on the same connection: resetting one stream
+%% mid-body must not disturb the sibling upload.
+concurrent_uploads_with_one_stream_reset(Config) ->
+    Before = livery_req_sup:in_flight(),
+    Port = ?config(port, Config),
+    {ok, Conn} = h2:connect("127.0.0.1", Port, #{transport => tcp}),
+    try
+        H1 = [
+            {<<":method">>, <<"POST">>},
+            {<<":path">>, <<"/drop">>},
+            {<<":scheme">>, <<"http">>},
+            {<<":authority">>, <<"127.0.0.1">>}
+        ],
+        H2 = [
+            {<<":method">>, <<"POST">>},
+            {<<":path">>, <<"/keep">>},
+            {<<":scheme">>, <<"http">>},
+            {<<":authority">>, <<"127.0.0.1">>}
+        ],
+        {ok, S1} = h2:request(Conn, H1, #{end_stream => false}),
+        {ok, S2} = h2:request(Conn, H2, #{end_stream => false}),
+        receive
+            {ready, <<"/drop">>} -> ok
+        after 5000 -> ct:fail(drop_not_ready)
+        end,
+        receive
+            {ready, <<"/keep">>} -> ok
+        after 5000 -> ct:fail(keep_not_ready)
+        end,
+        ok = h2:send_data(Conn, S1, <<"partial-">>, false),
+        ok = h2:send_data(Conn, S2, <<"part1-">>, false),
+        ok = h2:cancel(Conn, S1),
+        ok = h2:send_data(Conn, S2, <<"part2">>, true),
+        {200, _, Body, _} = collect_response(Conn, S2, undefined, [], [], undefined),
+        ?assertEqual(<<"part1-part2">>, Body),
+        receive
+            {upload_reset, <<"/drop">>, {client_reset, _}} -> ok
+        after 5000 -> ct:fail(drop_did_not_reset)
+        end
+    after
+        h2:close(Conn)
     end,
     await_in_flight(Before, 2000).
 

@@ -61,7 +61,9 @@ conn_translator_test_() ->
             fun forward_other_delivers_non_http_and_unmatched_events/0,
             fun forward_other_request_shape_draining_and_owner_down/0,
             fun stop_sending_fires_disconnect_without_ending_request_body/0,
-            fun connection_close_unblocks_infinity_body_read_and_livery_timeout/0
+            fun connection_close_unblocks_infinity_body_read_and_livery_timeout/0,
+            fun concurrent_multiplexed_uploads_with_one_stream_reset/0,
+            fun admission_refusal_during_active_uploads/0
         ]}.
 
 stop_sup(Pid) ->
@@ -880,6 +882,109 @@ connection_close_unblocks_infinity_body_read_and_livery_timeout() ->
         {body_res, <<"/over">>, BadOver} -> error({unexpected_over_res, BadOver})
     after 1000 -> error(no_over_res)
     end,
+    close_and_wait(C).
+
+concurrent_multiplexed_uploads_with_one_stream_reset() ->
+    Test = self(),
+    Handler = fun(Req) ->
+        Path = livery_req:path(Req),
+        ok = livery_req:on_disconnect(Req, fun() -> Test ! {disc_cb, Path} end),
+        {stream, Reader} = livery_req:body(Req),
+        case livery_body:read_all(Reader, 2000) of
+            {ok, Body, R1} ->
+                Test ! {completed, Path, Body, livery_body:trailers(R1)},
+                livery_resp:text(200, Body);
+            {error, Reason, _} ->
+                Test ! {errored, Path, Reason},
+                livery_resp:empty(499)
+        end
+    end,
+    C = start_conn(Handler),
+    wire(C, {request, 1, <<"POST">>, <<"/s1">>, [], false}),
+    wire(C, {request, 3, <<"POST">>, <<"/s3">>, [], false}),
+    wire(C, {request, 5, <<"POST">>, <<"/s5">>, [], false}),
+    wire(C, {data, 1, <<"a1-">>, false}),
+    wire(C, {data, 3, <<"b1-">>, false}),
+    wire(C, {data, 5, <<"c1-">>, false}),
+    %% Reset stream 1 mid-upload while streams 3 and 5 continue.
+    wire(C, {stream_reset, 1, cancel}),
+    wire(C, {data, 3, <<"b2">>, false}),
+    wire(C, {trailers, 3, [{<<"x-s3">>, <<"ok">>}]}),
+    wire(C, {data, 5, <<"c2">>, true}),
+    receive
+        {errored, <<"/s1">>, {client_reset, cancel}} -> ok
+    after 1000 -> error(s1_not_reset)
+    end,
+    receive
+        {disc_cb, <<"/s1">>} -> ok
+    after 1000 -> error(s1_no_disc_cb)
+    end,
+    receive
+        {completed, <<"/s3">>, <<"b1-b2">>, [{<<"x-s3">>, <<"ok">>}]} -> ok
+    after 1000 -> error(s3_not_completed)
+    end,
+    receive
+        {completed, <<"/s5">>, <<"c1-c2">>, undefined} -> ok
+    after 1000 -> error(s5_not_completed)
+    end,
+    ?assertEqual(<<"b1-b2">>, recv_body(C, 3)),
+    ?assertEqual(<<"c1-c2">>, recv_body(C, 5)),
+    ?assertEqual(
+        none,
+        receive
+            {disc_cb, P} when P =:= <<"/s3">>; P =:= <<"/s5">> -> {unexpected_disc, P}
+        after 50 -> none
+        end
+    ),
+    close_and_wait(C).
+
+admission_refusal_during_active_uploads() ->
+    Test = self(),
+    livery_req_sup:set_max_concurrent_requests(2),
+    Handler = fun(Req) ->
+        Path = livery_req:path(Req),
+        Test ! {started, Path},
+        {stream, Reader} = livery_req:body(Req),
+        {ok, Body, _} = livery_body:read_all(Reader, 2000),
+        livery_resp:text(200, Body)
+    end,
+    C = start_conn(Handler, #{
+        credit_threshold => 4,
+        credit => fun(Sid, N) -> Test ! {credit, Sid, N} end,
+        on_abandoned => fun(Sid) -> Test ! {abandoned, Sid} end
+    }),
+    wire(C, {request, 1, <<"POST">>, <<"/u1">>, [], false}),
+    wire(C, {request, 3, <<"POST">>, <<"/u2">>, [], false}),
+    receive
+        {started, <<"/u1">>} -> ok
+    after 1000 -> error(u1_not_started)
+    end,
+    receive
+        {started, <<"/u2">>} -> ok
+    after 1000 -> error(u2_not_started)
+    end,
+    %% Third upload arrives at the cap: refused with 503 and stopped.
+    wire(C, {request, 5, <<"POST">>, <<"/u3">>, [], false}),
+    ?assertEqual(503, recv_status(C, 5)),
+    receive
+        {abandoned, 5} -> ok
+    after 1000 -> error(u3_not_abandoned)
+    end,
+    %% Active uploads keep receiving chunks, returning credit, and finishing.
+    wire(C, {data, 1, <<"abcd">>, false}),
+    wire(C, {data, 3, <<"wxyz">>, false}),
+    receive
+        {credit, 1, 4} -> ok
+    after 1000 -> error(no_credit_1)
+    end,
+    receive
+        {credit, 3, 4} -> ok
+    after 1000 -> error(no_credit_3)
+    end,
+    wire(C, {data, 1, <<"!">>, true}),
+    wire(C, {data, 3, <<"?">>, true}),
+    ?assertEqual(<<"abcd!">>, recv_body(C, 1)),
+    ?assertEqual(<<"wxyz?">>, recv_body(C, 3)),
     close_and_wait(C).
 
 recv_body(#{run_ref := RunRef}, StreamId) ->

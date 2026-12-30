@@ -332,3 +332,116 @@ not_acceptable_carries_vary_test() ->
     Cap = run_full(#{min_size => 0}, ?JSON, [{<<"accept-encoding">>, <<"identity;q=0">>}]),
     ?assertEqual(406, livery_test_adapter:status(Cap)),
     ?assert(has_vary(<<"accept-encoding">>, Cap)).
+
+%% Verify fast-path (no `;') and q-value slow-path negotiation agree across
+%% wildcards, identity, mixed case, whitespace, and empty comma entries.
+fast_and_q_negotiation_equivalence_test_() ->
+    [
+        {"mixed case and whitespace",
+            ?_assertEqual({200, <<"gzip">>}, encoding(<<"  , Deflate , GZIP , ">>))},
+        {"identity and gzip without q prefers gzip (tie broken by server order)",
+            ?_assertEqual({200, <<"gzip">>}, encoding(<<"identity, gzip">>))},
+        {"identity;q=1 and gzip;q=1 matches fast path",
+            ?_assertEqual({200, <<"gzip">>}, encoding(<<"identity;q=1, gzip;q=1">>))},
+        {"identity;q=0.5 and gzip;q=0.5 prefers gzip",
+            ?_assertEqual({200, <<"gzip">>}, encoding(<<"identity;q=0.5, gzip;q=0.5">>))},
+        {"unknown coding with wildcard picks server preferred codec",
+            ?_assertEqual({200, <<"gzip">>}, encoding(<<"br, *">>))},
+        {"gzip refused with bare wildcard selects deflate",
+            ?_assertEqual({200, <<"deflate">>}, encoding(<<"gzip;q=0, *">>))},
+        {"wildcard with identity refused still compresses with gzip",
+            ?_assertEqual({200, <<"gzip">>}, encoding(<<"*, identity;q=0">>))},
+        {"wildcard alone with empty codecs falls back to identity",
+            ?_assertEqual(
+                undefined,
+                h(
+                    <<"content-encoding">>,
+                    run_full(#{min_size => 0, codecs => []}, ?JSON, [
+                        {<<"accept-encoding">>, <<"*">>}
+                    ])
+                )
+            )},
+        {"identity only without q passes through",
+            ?_assertEqual({200, undefined}, encoding(<<"identity">>))}
+    ].
+
+%% Header rewriting: Vary deduplication, strong/weak ETag, Content-Length
+%% replacement/removal, and trailers across full and chunked responses.
+header_rewriting_vary_etag_cl_trailers_test_() ->
+    [
+        {"existing Vary: Origin keeps Origin and adds Accept-Encoding", fun() ->
+            Handler = fun(_R) ->
+                livery_resp:with_header(<<"vary">>, <<"Origin">>, livery_resp:json(200, ?JSON))
+            end,
+            Cap = livery_test_adapter:run(
+                [{livery_compress, #{min_size => 0}}], Handler, gzip([])
+            ),
+            ?assertEqual(<<"gzip">>, h(<<"content-encoding">>, Cap)),
+            ?assert(has_vary(<<"origin">>, Cap)),
+            ?assert(has_vary(<<"accept-encoding">>, Cap))
+        end},
+        {"existing Vary with Accept-Encoding is not duplicated", fun() ->
+            Handler = fun(_R) ->
+                livery_resp:with_header(
+                    <<"vary">>, <<"Origin, Accept-Encoding">>, livery_resp:json(200, ?JSON)
+                )
+            end,
+            Cap = livery_test_adapter:run(
+                [{livery_compress, #{min_size => 0}}], Handler, gzip([])
+            ),
+            VaryHeaders = [V || {<<"vary">>, V} <- livery_test_adapter:headers(Cap)],
+            ?assertEqual([<<"Origin, Accept-Encoding">>], VaryHeaders)
+        end},
+        {"existing Content-Length on full response is replaced without duplicates", fun() ->
+            Handler = fun(_R) ->
+                R0 = livery_resp:json(200, ?JSON),
+                R1 = livery_resp:with_header(
+                    <<"content-length">>, integer_to_binary(byte_size(?JSON)), R0
+                ),
+                livery_resp:with_etag(<<"v2">>, R1)
+            end,
+            Cap = livery_test_adapter:run(
+                [{livery_compress, #{min_size => 0}}], Handler, gzip([])
+            ),
+            Body = livery_test_adapter:body(Cap),
+            CLs = [V || {<<"content-length">>, V} <- livery_test_adapter:headers(Cap)],
+            ?assertEqual([integer_to_binary(byte_size(Body))], CLs),
+            ?assertEqual(<<"W/\"v2\"">>, h(<<"etag">>, Cap)),
+            ?assertEqual(?JSON, zlib:gunzip(Body))
+        end},
+        {"existing Content-Length on full response with trailers is dropped", fun() ->
+            Handler = fun(_R) ->
+                R0 = livery_resp:json(200, ?JSON),
+                R1 = livery_resp:with_header(
+                    <<"content-length">>, integer_to_binary(byte_size(?JSON)), R0
+                ),
+                R2 = livery_resp:with_etag(<<"v3">>, R1),
+                livery_resp:with_trailers([{<<"x-sig">>, <<"ok">>}], R2)
+            end,
+            Cap = livery_test_adapter:run(
+                [{livery_compress, #{min_size => 0}}], Handler, gzip([])
+            ),
+            ?assertEqual(undefined, h(<<"content-length">>, Cap)),
+            ?assertEqual(<<"W/\"v3\"">>, h(<<"etag">>, Cap)),
+            ?assertEqual([{<<"x-sig">>, <<"ok">>}], livery_test_adapter:trailers(Cap)),
+            ?assertEqual(?JSON, zlib:gunzip(livery_test_adapter:body(Cap)))
+        end},
+        {"existing Content-Length on chunked response is dropped", fun() ->
+            Handler = fun(_R) ->
+                livery_resp:stream(
+                    200,
+                    [
+                        {<<"content-type">>, <<"application/json">>},
+                        {<<"content-length">>, <<"999">>}
+                    ],
+                    fun(Emit) -> Emit(?JSON) end
+                )
+            end,
+            Cap = livery_test_adapter:run(
+                [{livery_compress, #{min_size => 0}}], Handler, gzip([])
+            ),
+            ?assertEqual(undefined, h(<<"content-length">>, Cap)),
+            ?assertEqual(<<"gzip">>, h(<<"content-encoding">>, Cap)),
+            ?assertEqual(?JSON, zlib:gunzip(livery_test_adapter:body(Cap)))
+        end}
+    ].

@@ -339,6 +339,67 @@ router_handler_per_route_short_circuit_test() ->
     ?assertEqual(403, livery_test_adapter:status(Cap)),
     ?assertEqual(<<"blocked">>, livery_test_adapter:body(Cap)).
 
+router_handler_precompiled_nested_middleware_and_meta_test() ->
+    Tag = fun(Label) ->
+        fun(Req, Next) ->
+            Trace = livery_req:meta(trace, Req, []),
+            Next(livery_req:set_meta(trace, Trace ++ [Label], Req))
+        end
+    end,
+    BindCheck = fun(Req, Next) ->
+        Id = livery_req:binding(<<"id">>, Req, <<"-">>),
+        Trace = livery_req:meta(trace, Req, []),
+        Next(livery_req:set_meta(trace, Trace ++ [{route_mw, Id}], Req))
+    end,
+    Echo = fun(Req) ->
+        Trace = livery_req:meta(trace, Req, []),
+        Id = livery_req:binding(<<"id">>, Req, <<"-">>),
+        livery_resp:text(200, io_lib:format("~0p|~s", [Trace, Id]))
+    end,
+    Sub = livery_router:layer(
+        [{?MODULE, sub_layer}],
+        livery_router:compile([
+            {<<"GET">>, <<"/items/:id">>, Echo, #{
+                tag => item,
+                middleware => [BindCheck]
+            }},
+            {<<"GET">>, <<"/meta-only">>, Echo, #{tag => plain_meta}},
+            {<<"GET">>, <<"/empty-mw">>, Echo, #{tag => empty_mw, middleware => []}},
+            {<<"GET">>, <<"/bare">>, Echo}
+        ])
+    ),
+    Root = livery_router:compile([
+        {<<"GET">>, <<"/root">>, Echo, raw_meta},
+        {<<"GET">>, <<"/mfa/:name">>, {?MODULE, rh_greet}, #{tag => mfa}}
+    ]),
+    Merged = livery_router:nest(<<"/api/v1">>, Sub, Root),
+    %% Non-middleware route metadata stays intact on the caller's router.
+    {ok, _, #{<<"id">> := <<"42">>}, #{tag := item, middleware := [_, _]}} =
+        livery_router:match(<<"GET">>, <<"/api/v1/items/42">>, Merged),
+    {ok, _, #{}, #{tag := plain_meta, middleware := [_]}} =
+        livery_router:match(<<"GET">>, <<"/api/v1/meta-only">>, Merged),
+    {ok, _, #{}, raw_meta} = livery_router:match(<<"GET">>, <<"/root">>, Merged),
+    H = livery:router_handler(Merged),
+    Run = fun(Path) ->
+        livery_test_adapter:body(
+            livery_test_adapter:run([Tag(outer)], H, #{method => <<"GET">>, path => Path})
+        )
+    end,
+    ?assertEqual(
+        <<"[outer,sub_layer,{route_mw,<<\"42\">>}]|42">>,
+        Run(<<"/api/v1/items/42">>)
+    ),
+    ?assertEqual(<<"[outer,sub_layer]|-">>, Run(<<"/api/v1/meta-only">>)),
+    ?assertEqual(<<"[outer,sub_layer]|-">>, Run(<<"/api/v1/empty-mw">>)),
+    ?assertEqual(<<"[outer,sub_layer]|-">>, Run(<<"/api/v1/bare">>)),
+    ?assertEqual(<<"[outer]|-">>, Run(<<"/root">>)),
+    ?assertEqual(<<"hello, ada">>, Run(<<"/mfa/ada">>)).
+
+%% Middleware callback used by router_handler_precompiled_nested_middleware_and_meta_test.
+call(Req, Next, Label) ->
+    Trace = livery_req:meta(trace, Req, []),
+    Next(livery_req:set_meta(trace, Trace ++ [Label], Req)).
+
 %% Route handlers used by the router_handler tests.
 rh_index(_Req) -> livery_resp:text(200, <<"index">>).
 rh_greet(Req) -> livery_resp:text(200, [<<"hello, ">>, livery_req:binding(<<"name">>, Req)]).

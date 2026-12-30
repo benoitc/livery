@@ -48,6 +48,7 @@
     oversize_open_upload_delivers_413/1,
     bodyless_get_reads_eof/1,
     large_full_response/1,
+    full_response_send_piece_boundaries/1,
     custom_connection_handler_preserves_peer/1,
     peer_updates_after_migration/1,
     custom_owner_receives_requests_and_events_in_order/1,
@@ -90,6 +91,7 @@ all() ->
         oversize_open_upload_delivers_413,
         bodyless_get_reads_eof,
         large_full_response,
+        full_response_send_piece_boundaries,
         custom_connection_handler_preserves_peer,
         peer_updates_after_migration,
         custom_owner_receives_requests_and_events_in_order,
@@ -399,6 +401,29 @@ large_full_response(Config) ->
     {Status, _, Body, _} = get(Config, <<"/">>),
     ?assertEqual(200, Status),
     ?assertEqual(binary:copy(<<"z">>, 131072), Body).
+
+%% Exact ?SEND_PIECE (65536) boundary: 65535 and 65536 take the coalesced
+%% quic_h3:respond/5 path, while 65537 takes the multi-piece path.
+full_response_send_piece_boundaries(Config) ->
+    Port = ?config(port, Config),
+    {ok, Conn} = quic_h3:connect(<<"localhost">>, Port, #{verify => verify_none, sync => true}),
+    try
+        lists:foreach(
+            fun(Size) ->
+                Path = <<"/", (integer_to_binary(Size))/binary>>,
+                {200, _, Body, _} = get_on_conn(Conn, Path),
+                Expected = boundary_payload(Size),
+                ?assertEqual(Size, byte_size(Body)),
+                ?assertEqual(crypto:hash(sha256, Expected), crypto:hash(sha256, Body))
+            end,
+            [65535, 65536, 65537]
+        )
+    after
+        catch quic_h3:close(Conn)
+    end.
+
+boundary_payload(Size) ->
+    iolist_to_binary([<<(I rem 251):8>> || I <- lists:seq(1, Size)]).
 
 %% A caller-supplied connection_handler still runs while livery_h3 keeps
 %% caching peer metadata for requests.
@@ -860,6 +885,11 @@ handler_for(peer_updates_after_migration) ->
 handler_for(large_full_response) ->
     Body = binary:copy(<<"z">>, 131072),
     fun(_R) -> livery_resp:text(200, Body) end;
+handler_for(full_response_send_piece_boundaries) ->
+    fun(R) ->
+        <<"/", SizeBin/binary>> = livery_req:path(R),
+        livery_resp:text(200, boundary_payload(binary_to_integer(SizeBin)))
+    end;
 handler_for(slow_reader_holds_client_back) ->
     fun(R) ->
         %% Count what reached this mailbox twice, without reading. Held

@@ -60,7 +60,8 @@ conn_translator_test_() ->
             fun await_and_run_preserves_first_event_and_exits_on_guard_down/0,
             fun forward_other_delivers_non_http_and_unmatched_events/0,
             fun forward_other_request_shape_draining_and_owner_down/0,
-            fun stop_sending_fires_disconnect_without_ending_request_body/0
+            fun stop_sending_fires_disconnect_without_ending_request_body/0,
+            fun connection_close_unblocks_infinity_body_read_and_livery_timeout/0
         ]}.
 
 stop_sup(Pid) ->
@@ -784,6 +785,101 @@ stop_sending_fires_disconnect_without_ending_request_body() ->
         after 50 -> none
         end
     ),
+    close_and_wait(C).
+
+connection_close_unblocks_infinity_body_read_and_livery_timeout() ->
+    Test = self(),
+    Handler = fun(Req) ->
+        Path = livery_req:path(Req),
+        ok = livery_req:on_disconnect(Req, fun() -> Test ! {cb, Path} end),
+        {stream, Reader} = livery_req:body(Req),
+        case Path of
+            <<"/open">> ->
+                Test ! open_ready,
+                Res = livery_body:read(Reader, infinity),
+                Test ! {body_res, Path, Res},
+                livery_resp:empty(499);
+            <<"/done">> ->
+                Test ! {done_ready, self()},
+                receive
+                    go_done -> ok
+                after 2000 -> ok
+                end,
+                Res = livery_body:read_all(Reader, infinity),
+                Test ! {body_res, Path, Res},
+                livery_resp:empty(200);
+            <<"/over">> ->
+                Test ! {over_ready, self()},
+                receive
+                    go_over -> ok
+                after 2000 -> ok
+                end,
+                Res = livery_body:read_all(Reader, infinity),
+                Test ! {body_res, Path, Res},
+                livery_resp:empty(413)
+        end
+    end,
+    C = start_conn(Handler, #{
+        max_body => 4,
+        stack => [{livery_timeout, #{after_ms => 10000}}]
+    }),
+    wire(C, {request, 1, <<"POST">>, <<"/open">>, [], false}),
+    wire(C, {request, 3, <<"POST">>, <<"/done">>, [], false}),
+    wire(C, {request, 5, <<"POST">>, <<"/over">>, [], false}),
+    receive
+        open_ready -> ok
+    after 1000 -> error(open_not_ready)
+    end,
+    DonePid =
+        receive
+            {done_ready, P3} -> P3
+        after 1000 -> error(done_not_ready)
+        end,
+    OverPid =
+        receive
+            {over_ready, P5} -> P5
+        after 1000 -> error(over_not_ready)
+        end,
+    wire(C, {data, 3, <<"ok">>, true}),
+    wire(C, {data, 5, <<"12345">>, false}),
+    %% Close the connection while /open is blocked in read/2 with infinity.
+    wire(C, {closed, peer_closed}),
+    receive
+        {body_res, <<"/open">>, {error, {client_reset, {connection_closed, peer_closed}}, _}} ->
+            ok;
+        {body_res, <<"/open">>, Other} ->
+            error({unexpected_open_res, Other})
+    after 1000 ->
+        DonePid ! go_done,
+        OverPid ! go_over,
+        exit(maps:get(pid, C), kill),
+        error(open_body_read_infinity_hung_on_conn_close)
+    end,
+    receive
+        {cb, <<"/open">>} -> ok
+    after 1000 -> error(no_open_cb)
+    end,
+    ?assertEqual(
+        none,
+        receive
+            {cb, <<"/open">>} -> dup
+        after 50 -> none
+        end
+    ),
+    %% Completed and oversized streams keep their terminal semantics even
+    %% after the connection closed.
+    DonePid ! go_done,
+    OverPid ! go_over,
+    receive
+        {body_res, <<"/done">>, {ok, <<"ok">>, _}} -> ok;
+        {body_res, <<"/done">>, BadDone} -> error({unexpected_done_res, BadDone})
+    after 1000 -> error(no_done_res)
+    end,
+    receive
+        {body_res, <<"/over">>, {error, body_too_large, _}} -> ok;
+        {body_res, <<"/over">>, BadOver} -> error({unexpected_over_res, BadOver})
+    after 1000 -> error(no_over_res)
+    end,
     close_and_wait(C).
 
 recv_body(#{run_ref := RunRef}, StreamId) ->

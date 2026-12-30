@@ -448,3 +448,64 @@ drain_all() ->
         Msg -> [Msg | drain_all()]
     after 0 -> []
     end.
+
+connection_down_unblocks_infinity_body_read_and_preserves_terminal_states_test() ->
+    %% Unfinished body: connection close unblocks read/2 with infinity timeout
+    %% and fires on_disconnect once.
+    Self = self(),
+    {ReadPid, ReadRef} = spawn_monitor(fun() ->
+        #{pid := Pid1, conn := Conn1, body := B1, disc := D1} = start(infinity),
+        Pid1 ! {livery_on_disconnect, D1, fun() -> Self ! cb1 end},
+        Self ! {conn1, Conn1},
+        Self ! {read1, livery_body:read(livery_body:new(B1, Pid1), infinity)}
+    end),
+    Conn1 =
+        receive
+            {conn1, C} -> C
+        after 1000 -> error(no_conn1)
+        end,
+    Conn1 ! stop,
+    receive
+        {read1, {error, {client_reset, {connection_closed, _}}, _}} ->
+            ok;
+        {read1, Other} ->
+            error({unexpected_read1, Other})
+    after 1000 ->
+        exit(ReadPid, kill),
+        error(body_read_infinity_hung_on_conn_close)
+    end,
+    receive
+        {'DOWN', ReadRef, process, ReadPid, normal} -> ok
+    after 1000 -> error(reader_did_not_exit)
+    end,
+    receive
+        cb1 -> ok
+    after 1000 -> error(no_cb1)
+    end,
+    ?assertEqual(
+        none,
+        receive
+            cb1 -> dup
+        after 50 -> none
+        end
+    ),
+
+    %% Completed body (data_eof): connection close does not inject a reset.
+    #{conn := Conn2, body := B2} = T2 = start(infinity),
+    wire(T2, {chunk, <<"done">>, true}),
+    Conn2 ! stop,
+    ?assertMatch({ok, <<"done">>, _}, livery_body:read_all(livery_body:new(B2), 500)),
+
+    %% Completed body with trailers: trailers preserved after connection close.
+    #{conn := Conn3, body := B3} = T3 = start(infinity),
+    wire(T3, {chunk, <<"a">>, false}),
+    wire(T3, {trailers, [{<<"x-t">>, <<"1">>}]}),
+    Conn3 ! stop,
+    {ok, <<"a">>, R3} = livery_body:read_all(livery_body:new(B3), 500),
+    ?assertEqual([{<<"x-t">>, <<"1">>}], livery_body:trailers(R3)),
+
+    %% Oversized body: body_too_large preserved after connection close.
+    #{conn := Conn4, body := B4} = T4 = start(4),
+    wire(T4, {chunk, <<"12345">>, false}),
+    Conn4 ! stop,
+    ?assertMatch({error, body_too_large, _}, livery_body:read_all(livery_body:new(B4), 500)).

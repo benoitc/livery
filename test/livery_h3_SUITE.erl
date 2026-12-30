@@ -54,7 +54,8 @@
     custom_owner_death_closes_connection/1,
     custom_handler_override_preserves_default_request_shape/1,
     client_stop_sending_cancels_response_stream/1,
-    client_stop_sending_preserves_open_request_body/1
+    client_stop_sending_preserves_open_request_body/1,
+    body_read_infinity_unblocks_on_connection_close/1
 ]).
 
 %%====================================================================
@@ -95,7 +96,8 @@ all() ->
         custom_owner_death_closes_connection,
         custom_handler_override_preserves_default_request_shape,
         client_stop_sending_cancels_response_stream,
-        client_stop_sending_preserves_open_request_body
+        client_stop_sending_preserves_open_request_body,
+        body_read_infinity_unblocks_on_connection_close
     ].
 
 init_per_suite(Config) ->
@@ -634,6 +636,31 @@ client_stop_sending_preserves_open_request_body(Config) ->
         catch quic_h3:close(Conn)
     end.
 
+%% A handler blocked in livery_body:read(Reader, infinity) behind
+%% livery_timeout unblocks promptly when the H3 connection closes mid-body.
+body_read_infinity_unblocks_on_connection_close(Config) ->
+    Before = livery_req_sup:in_flight(),
+    {ok, Conn, _StreamId} = open_request(Config, <<"POST">>),
+    receive
+        handler_ready -> ok
+    after 5000 -> ct:fail(handler_did_not_start)
+    end,
+    catch quic_h3:close(Conn),
+    receive
+        {body_result, {error, {client_reset, {connection_closed, _}}, _}} -> ok;
+        {body_result, Other} -> ct:fail({unexpected_body_result, Other})
+    after 3000 -> ct:fail(body_read_infinity_hung_on_h3_close)
+    end,
+    receive
+        cancelled -> ok
+    after 3000 -> ct:fail(cancel_callback_not_run)
+    end,
+    receive
+        cancelled -> ct:fail(duplicate_cancel_callback)
+    after 100 -> ok
+    end,
+    await_in_flight(Before, 2000).
+
 %% The handler crashes after its first event. The response has started,
 %% so it cannot become a 500: the stream is reset (RFC 9114 section
 %% 4.1.1) and no second response is written on it.
@@ -729,7 +756,10 @@ opts_for(custom_handler_override_preserves_default_request_shape) ->
 opts_for(_TC) ->
     #{}.
 
-stack_for(_TC) -> [].
+stack_for(body_read_infinity_unblocks_on_connection_close) ->
+    [{livery_timeout, #{after_ms => 10000}}];
+stack_for(_TC) ->
+    [].
 
 handler_for(TC) when
     TC =:= oversize_upload_delivers_413; TC =:= oversize_open_upload_delivers_413
@@ -767,6 +797,15 @@ handler_for(TC) when
                     iolist_to_binary(io_lib:format("~p", [Other]))
             end,
         livery_resp:text(200, Body)
+    end;
+handler_for(body_read_infinity_unblocks_on_connection_close) ->
+    Test = self(),
+    fun(R) ->
+        ok = livery_req:on_disconnect(R, fun() -> Test ! cancelled end),
+        Test ! handler_ready,
+        {stream, Reader} = livery_req:body(R),
+        Test ! {body_result, livery_body:read(Reader, infinity)},
+        livery_resp:empty(499)
     end;
 handler_for(client_stop_sending_cancels_response_stream) ->
     Test = self(),

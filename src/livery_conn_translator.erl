@@ -269,14 +269,9 @@ start_stream(StreamId, Method, Path, Headers, EndStream, #c{build_request = Buil
     admit_stream(StreamId, Stream, Ref, BodyState, EndStream, Req, C).
 
 -spec admit_stream(
-    term(),
-    livery_adapter:stream(),
-    reference(),
-    {accepting, non_neg_integer()} | finished,
-    boolean(),
-    livery_req:req(),
-    state()
-) -> state().
+    term(), livery_adapter:stream(), reference(), term(), boolean(), term(), state()
+) ->
+    state().
 admit_stream(StreamId, Stream, Ref, BodyState, EndStream, Req, C) ->
     Args = #{
         adapter => C#c.adapter,
@@ -290,14 +285,11 @@ admit_stream(StreamId, Stream, Ref, BodyState, EndStream, Req, C) ->
             register_worker(StreamId, Worker, Ref, BodyState, C);
         {error, _} ->
             overloaded(C#c.adapter, Stream),
-            reject_open_body(StreamId, EndStream, C)
+            case EndStream of
+                true -> C;
+                false -> abandon_stream(StreamId, C)
+            end
     end.
-
-reject_open_body(_StreamId, true, C) ->
-    C;
-reject_open_body(StreamId, false, C) ->
-    stop_client(StreamId, C#c.on_abandoned),
-    track_draining(StreamId, C).
 
 -spec register_worker(
     term(), pid(), reference(), {accepting, non_neg_integer()} | finished, state()
@@ -503,8 +495,15 @@ conn_closed(_Reason, #c{closed = true} = C) ->
     C;
 conn_closed(Reason, #c{streams = Streams} = C) ->
     Notice = {connection_closed, Reason},
-    Streams1 = maps:map(fun(_Id, S) -> fire_stream(S, Notice) end, Streams),
+    Streams1 = maps:map(fun(_Id, S) -> close_stream(S, Notice) end, Streams),
     C#c{closed = true, streams = Streams1}.
+
+-spec close_stream(stream_state(), term()) -> stream_state().
+close_stream(#s{body = {accepting, _}} = S, Notice) ->
+    send(S, {reset, Notice}),
+    fire_stream(S#s{body = finished}, Notice);
+close_stream(S, Notice) ->
+    fire_stream(S, Notice).
 
 %%====================================================================
 %% Helpers
@@ -534,16 +533,16 @@ send(#s{worker = Worker, ref = Ref}, Msg) ->
 fire_stream(#s{fired = Fired, worker = Worker, ref = Ref, callbacks = Cbs} = S, Reason) ->
     S#s{fired = livery_disconnect:fire_once(Fired, Worker, Ref, Reason, Cbs)}.
 
--spec abandoned(term(), {accepting, non_neg_integer()} | finished | dropping | dropped, state()) ->
-    state().
-abandoned(StreamId, {accepting, _}, C) ->
-    stop_client(StreamId, C#c.on_abandoned),
-    track_draining(StreamId, C);
-abandoned(StreamId, dropping, C) ->
-    stop_client(StreamId, C#c.on_abandoned),
-    track_draining(StreamId, C);
+-spec abandoned(term(), term(), state()) -> state().
+abandoned(StreamId, Body, C) when Body =:= dropping; is_tuple(Body) ->
+    abandon_stream(StreamId, C);
 abandoned(_StreamId, _Body, C) ->
     C.
+
+-spec abandon_stream(term(), state()) -> state().
+abandon_stream(StreamId, C) ->
+    stop_client(StreamId, C#c.on_abandoned),
+    track_draining(StreamId, C).
 
 %% Remember a non-released HTTP stream whose body has not finished yet so
 %% trailing wire chunks are dropped rather than forwarded to `forward_other'.
@@ -573,13 +572,14 @@ evict_draining(Draining, Order) ->
     end.
 
 -spec forward_or_drop(term(), term(), boolean(), state()) -> state().
-forward_or_drop(StreamId, _Event, Done, #c{draining = Draining} = C) when
+forward_or_drop(StreamId, _Event, true, #c{draining = Draining} = C) when
     is_map_key(StreamId, Draining)
 ->
-    case Done of
-        true -> C#c{draining = maps:remove(StreamId, Draining)};
-        false -> C
-    end;
+    C#c{draining = maps:remove(StreamId, Draining)};
+forward_or_drop(StreamId, _Event, false, #c{draining = Draining} = C) when
+    is_map_key(StreamId, Draining)
+->
+    C;
 forward_or_drop(_StreamId, Event, _Done, C) ->
     forward(Event, C),
     C.

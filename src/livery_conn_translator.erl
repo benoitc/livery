@@ -495,6 +495,6 @@ overloaded(Adapter, Stream) ->
         Stream,
         503,
         [{<<"content-type">>, <<"text/plain; charset=utf-8">>}],
-        #{end_stream => true}
+        #{end_stream => true, retry => false}
     ),
     ok.

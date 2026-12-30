@@ -26,6 +26,7 @@
     emit_reset_no_disconnect/1,
     json_response/1,
     empty_response/1,
+    end_stream_headers_coalesced/1,
     streaming_chunked_response/1,
     sse_response/1,
     echo_buffered_body/1,
@@ -56,6 +57,7 @@ all() ->
         emit_reset_no_disconnect,
         json_response,
         empty_response,
+        end_stream_headers_coalesced,
         streaming_chunked_response,
         sse_response,
         echo_buffered_body,
@@ -128,6 +130,62 @@ empty_response(Config) ->
     {Status, _Headers, Body, _} = get(Config, <<"/">>),
     ?assertEqual(204, Status),
     ?assertEqual(<<>>, Body).
+
+%% Headers-only terminating responses (204, empty full body, HEAD, and
+%% admission-overload 503) must coalesce through h2:respond/5 in a single
+%% batched call instead of send_response/4 + send_data(<<>>, true).
+end_stream_headers_coalesced(Config) ->
+    Port = ?config(port, Config),
+    {ok, Conn} = h2:connect("127.0.0.1", Port, #{transport => tcp}),
+    Self = self(),
+    erlang:trace(all, true, [call, {tracer, Self}]),
+    erlang:trace_pattern({h2, respond, 5}, true, [local]),
+    erlang:trace_pattern({h2, send_data, 4}, true, [local]),
+    try
+        {ok, S1} = h2:request(Conn, <<"GET">>, <<"/empty">>, base_headers(<<"GET">>, <<"/empty">>)),
+        {204, _, <<>>, _} = collect_response(Conn, S1, undefined, [], [], undefined),
+        {ok, S2} = h2:request(Conn, <<"GET">>, <<"/zero">>, base_headers(<<"GET">>, <<"/zero">>)),
+        {200, _, <<>>, _} = collect_response(Conn, S2, undefined, [], [], undefined),
+        {ok, S3} = h2:request(
+            Conn, <<"HEAD">>, <<"/head">>, base_headers(<<"HEAD">>, <<"/head">>)
+        ),
+        {200, _, <<>>, _} = collect_response(Conn, S3, undefined, [], [], undefined),
+        %% Trigger an admission-overload 503 while one request occupies the cap.
+        livery_req_sup:set_max_concurrent_requests(1),
+        try
+            {ok, S4} = h2:request(
+                Conn, <<"GET">>, <<"/hold">>, base_headers(<<"GET">>, <<"/hold">>)
+            ),
+            receive
+                {holding, HoldPid} ->
+                    {ok, S5} = h2:request(
+                        Conn, <<"GET">>, <<"/empty">>, base_headers(<<"GET">>, <<"/empty">>)
+                    ),
+                    {503, _, <<>>, _} = collect_response(Conn, S5, undefined, [], [], undefined),
+                    HoldPid ! release
+            after 2000 -> ct:fail(hold_never_started)
+            end,
+            {204, _, <<>>, _} = collect_response(Conn, S4, undefined, [], [], undefined)
+        after
+            livery_req_sup:set_max_concurrent_requests(10000)
+        end
+    after
+        erlang:trace(all, false, [call, {tracer, Self}]),
+        erlang:trace_pattern({h2, respond, 5}, false, [local]),
+        erlang:trace_pattern({h2, send_data, 4}, false, [local]),
+        h2:close(Conn)
+    end,
+    {RespondCalls, SendDataCalls} = drain_h2_trace(0, 0),
+    ?assertEqual(0, SendDataCalls),
+    ?assertEqual(5, RespondCalls).
+
+drain_h2_trace(R, D) ->
+    receive
+        {trace, _, call, {h2, respond, _}} -> drain_h2_trace(R + 1, D);
+        {trace, _, call, {h2, send_data, _}} -> drain_h2_trace(R, D + 1)
+    after 0 ->
+        {R, D}
+    end.
 
 streaming_chunked_response(Config) ->
     {200, _, Body, _} = get(Config, <<"/">>),
@@ -207,6 +265,24 @@ stack_for(body_read_infinity_unblocks_on_connection_close) ->
 stack_for(_TC) ->
     [].
 
+handler_for(end_stream_headers_coalesced) ->
+    Parent = self(),
+    fun(R) ->
+        case livery_req:path(R) of
+            <<"/empty">> ->
+                livery_resp:empty(204);
+            <<"/zero">> ->
+                livery_resp:text(200, <<>>);
+            <<"/head">> ->
+                livery_resp:text(200, <<"ignored">>);
+            <<"/hold">> ->
+                Parent ! {holding, self()},
+                receive
+                    release -> livery_resp:empty(204)
+                after 5000 -> livery_resp:empty(500)
+                end
+        end
+    end;
 handler_for(TC) when
     TC =:= oversize_upload_delivers_413; TC =:= oversize_open_upload_delivers_413
 ->

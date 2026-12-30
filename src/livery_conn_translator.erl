@@ -231,12 +231,14 @@ handle_wire({trailers, StreamId, Trailers}, C) ->
     on_trailers(StreamId, Trailers, C);
 handle_wire({stream_reset, StreamId, Reason}, C) ->
     on_reset(StreamId, Reason, C);
+handle_wire({stop_sending, StreamId, ErrorCode}, C) ->
+    on_stop_sending(StreamId, ErrorCode, C);
 handle_wire({goaway, _LastStreamId, _ErrorCode} = Event, C) ->
-    call_goaway(C#c.on_goaway),
+    call_zero(C#c.on_goaway),
     forward(Event, C),
     C;
 handle_wire({goaway, _Id} = Event, C) ->
-    call_goaway(C#c.on_goaway),
+    call_zero(C#c.on_goaway),
     forward(Event, C),
     C;
 handle_wire({closed, Reason} = Event, C) ->
@@ -275,35 +277,27 @@ start_stream(StreamId, Method, Path, Headers, EndStream, #c{build_request = Buil
     livery_req:req(),
     state()
 ) -> state().
-admit_stream(
-    StreamId,
-    Stream,
-    Ref,
-    BodyState,
-    EndStream,
-    Req,
-    #c{adapter = Adapter, stack = Stack, handler = Handler} = C
-) ->
+admit_stream(StreamId, Stream, Ref, BodyState, EndStream, Req, C) ->
     Args = #{
-        adapter => Adapter,
+        adapter => C#c.adapter,
         stream => Stream,
         req => Req,
-        stack => Stack,
-        handler => Handler
+        stack => C#c.stack,
+        handler => C#c.handler
     },
     case livery_req_sup:start_request(Args) of
         {ok, Worker} ->
             register_worker(StreamId, Worker, Ref, BodyState, C);
         {error, _} ->
-            overloaded(Adapter, Stream),
-            case EndStream of
-                true ->
-                    C;
-                false ->
-                    stop_client(StreamId, C#c.on_abandoned),
-                    track_draining(StreamId, C)
-            end
+            overloaded(C#c.adapter, Stream),
+            reject_open_body(StreamId, EndStream, C)
     end.
+
+reject_open_body(_StreamId, true, C) ->
+    C;
+reject_open_body(StreamId, false, C) ->
+    stop_client(StreamId, C#c.on_abandoned),
+    track_draining(StreamId, C).
 
 -spec register_worker(
     term(), pid(), reference(), {accepting, non_neg_integer()} | finished, state()
@@ -404,6 +398,19 @@ on_reset(StreamId, Reason, #c{streams = Streams} = C) ->
             C#c{streams = Streams#{StreamId := S1}};
         error ->
             forward_or_drop(StreamId, {stream_reset, StreamId, Reason}, true, C)
+    end.
+
+%% RFC 9114 Section 4.1.1: a client's STOP_SENDING cancels only the response
+%% direction. Fire disconnect notifications for the worker, but leave the
+%% incoming request body open so any remaining chunks still arrive normally.
+-spec on_stop_sending(term(), term(), state()) -> state().
+on_stop_sending(StreamId, ErrorCode, #c{streams = Streams} = C) ->
+    case maps:find(StreamId, Streams) of
+        {ok, S} ->
+            S1 = fire_stream(S, {stop_sending, ErrorCode}),
+            C#c{streams = Streams#{StreamId := S1}};
+        error ->
+            forward_or_drop(StreamId, {stop_sending, StreamId, ErrorCode}, false, C)
     end.
 
 %%====================================================================
@@ -583,10 +590,6 @@ stop_client(StreamId, OnAbandoned) when is_function(OnAbandoned, 1) ->
     ok;
 stop_client(_StreamId, _OnAbandoned) ->
     ok.
-
--spec call_goaway(none | fun(() -> term())) -> ok.
-call_goaway(Fun) ->
-    call_zero(Fun).
 
 -spec call_zero(none | fun(() -> term())) -> ok.
 call_zero(Fun) when is_function(Fun, 0) ->

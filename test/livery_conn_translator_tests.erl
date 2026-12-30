@@ -59,7 +59,8 @@ conn_translator_test_() ->
             fun h3_overload_send_queue_full_does_not_block_admitted_post/0,
             fun await_and_run_preserves_first_event_and_exits_on_guard_down/0,
             fun forward_other_delivers_non_http_and_unmatched_events/0,
-            fun forward_other_request_shape_draining_and_owner_down/0
+            fun forward_other_request_shape_draining_and_owner_down/0,
+            fun stop_sending_fires_disconnect_without_ending_request_body/0
         ]}.
 
 stop_sup(Pid) ->
@@ -652,6 +653,7 @@ forward_other_request_shape_draining_and_owner_down() ->
 
     %% Hold two workers to saturate admission (cap = 2), then send an
     %% overloaded POST on stream 16 and verify its late data is also dropped.
+    ok = await_in_flight(0, 100),
     wire(C, {request, 8, <<"GET">>, <<"/hold">>, [], true}),
     wire(C, {request, 12, <<"GET">>, <<"/hold">>, [], true}),
     receive
@@ -701,6 +703,89 @@ forward_other_request_shape_draining_and_owner_down() ->
     ?assertEqual(ok, expect_forwarded(Conn2, {request, 0, <<"GET">>, <<"/six">>, [], true})),
     close_and_wait(C2).
 
+stop_sending_fires_disconnect_without_ending_request_body() ->
+    Test = self(),
+    Handler = fun(Req) ->
+        Path = livery_req:path(Req),
+        ok = livery_req:on_disconnect(Req, fun() -> Test ! {cb, Path} end),
+        Test ! {ready, Path},
+        Tag = livery_req:disconnect_tag(),
+        receive
+            {Tag, _, Reason} -> Test ! {disc_msg, Path, Reason}
+        after 1000 -> Test ! {disc_timeout, Path}
+        end,
+        {stream, Reader} = livery_req:body(Req),
+        Res = livery_body:read_all(Reader, 1000),
+        Test ! {body_result, Path, Res},
+        livery_resp:text(200, <<"done">>)
+    end,
+    C = start_conn(Handler, #{forward_other => Test}),
+    Conn = maps:get(conn, C),
+
+    %% Stream 0: STOP_SENDING fires disconnect, but incoming request body
+    %% continues arriving and completes normally.
+    wire(C, {request, 0, <<"POST">>, <<"/keep-reading">>, [], false}),
+    receive
+        {ready, <<"/keep-reading">>} -> ok
+    after 1000 -> error(not_ready_0)
+    end,
+    wire(C, {stop_sending, 0, 16#10c}),
+    receive
+        {disc_msg, <<"/keep-reading">>, {stop_sending, 16#10c}} -> ok
+    after 1000 -> error(no_stop_sending_disc_0)
+    end,
+    receive
+        {cb, <<"/keep-reading">>} -> ok
+    after 1000 -> error(no_stop_sending_cb_0)
+    end,
+    wire(C, {data, 0, <<"still-coming">>, true}),
+    receive
+        {body_result, <<"/keep-reading">>, {ok, <<"still-coming">>, _}} -> ok
+    after 1000 -> error(body_not_preserved_after_stop_sending)
+    end,
+
+    %% Stream 4: STOP_SENDING followed by stream_reset fires disconnect
+    %% callbacks exactly once while stream_reset still terminates the body.
+    wire(C, {request, 4, <<"POST">>, <<"/then-reset">>, [], false}),
+    receive
+        {ready, <<"/then-reset">>} -> ok
+    after 1000 -> error(not_ready_4)
+    end,
+    wire(C, {stop_sending, 4, 16#10c}),
+    receive
+        {disc_msg, <<"/then-reset">>, {stop_sending, 16#10c}} -> ok
+    after 1000 -> error(no_stop_sending_disc_4)
+    end,
+    receive
+        {cb, <<"/then-reset">>} -> ok
+    after 1000 -> error(no_stop_sending_cb_4)
+    end,
+    wire(C, {stream_reset, 4, 16#10c}),
+    receive
+        {body_result, <<"/then-reset">>, {error, {client_reset, 16#10c}, _}} -> ok
+    after 1000 -> error(reset_did_not_end_body)
+    end,
+    ?assertEqual(
+        none,
+        receive
+            {cb, <<"/then-reset">>} -> duplicate_cb
+        after 50 -> none
+        end
+    ),
+
+    %% Active stream STOP_SENDING is not forwarded to forward_other, while
+    %% unmatched stream STOP_SENDING is forwarded.
+    wire(C, {stop_sending, 99, 16#10c}),
+    ?assertEqual(ok, expect_forwarded(Conn, {stop_sending, 99, 16#10c})),
+    ?assertEqual(
+        none,
+        receive
+            {?TAG, Conn, {stop_sending, 0, _}} -> leaked
+        after 50 -> none
+        end
+    ),
+    close_and_wait(C).
+
 recv_body(#{run_ref := RunRef}, StreamId) ->
     receive
         {sent_data, RunRef, StreamId, Bin, _} -> Bin
@@ -711,4 +796,16 @@ recv_status(#{run_ref := RunRef}, StreamId) ->
     receive
         {sent_headers, RunRef, StreamId, Status, _, _} -> Status
     after 2000 -> error({no_headers, StreamId})
+    end.
+
+await_in_flight(Expected, 0) ->
+    ?assertEqual(Expected, livery_req_sup:in_flight()),
+    ok;
+await_in_flight(Expected, Tries) ->
+    case livery_req_sup:in_flight() of
+        Expected ->
+            ok;
+        _ ->
+            timer:sleep(10),
+            await_in_flight(Expected, Tries - 1)
     end.

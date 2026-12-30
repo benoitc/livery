@@ -51,6 +51,7 @@ You do not call it directly.
     {data, binary(), boolean()}
     | {trailers, [{binary(), binary()}]}
     | {reset, term()}
+    | {stop_sending, term()}
     | ignore.
 
 -type wire() :: #{
@@ -155,8 +156,10 @@ translate(Worker, #{body_ref := BodyRef, disc_ref := DiscRef, max_body := Max, w
         wire = Wire
     },
     case Wire of
-        #{stream_id := StreamId} -> loop_stream(T, StreamId);
-        #{} -> loop(T)
+        #{stream_id := StreamId, tag := Tag, key := Key, conn := Conn} ->
+            loop_stream(T, StreamId, Tag, Key, Conn);
+        #{} ->
+            loop(T)
     end.
 
 -doc """
@@ -240,35 +243,28 @@ loop(
 %% Matches only this stream's data, trailers, and reset messages so
 %% connection-wide signals (`closed', `upgraded', `connected', pipelined
 %% `request', and linked `EXIT' messages) stay untouched in the mailbox.
--spec loop_stream(state(), term()) -> ok.
-loop_stream(
-    #t{
-        worker = Worker,
-        wmref = WMRef,
-        cmref = CMRef,
-        body_ref = BodyRef,
-        disc_ref = DiscRef,
-        wire = #{tag := Tag, key := Key, conn := Conn}
-    } = T,
-    StreamId
-) ->
+-spec loop_stream(state(), term(), atom(), term(), pid()) -> ok.
+loop_stream(T, StreamId, Tag, Key, Conn) ->
+    #t{worker = Worker, wmref = WMRef, cmref = CMRef, body_ref = BodyRef, disc_ref = DiscRef} = T,
     receive
         {Tag, Key, {data, StreamId, Chunk, Fin}} ->
-            loop_stream(event({data, Chunk, Fin}, T), StreamId);
+            loop_stream(event({data, Chunk, Fin}, T), StreamId, Tag, Key, Conn);
         {Tag, Key, {trailers, StreamId, Trailers}} ->
-            loop_stream(event({trailers, Trailers}, T), StreamId);
+            loop_stream(event({trailers, Trailers}, T), StreamId, Tag, Key, Conn);
         {Tag, Key, {stream_reset, StreamId, Reason}} ->
-            loop_stream(event({reset, Reason}, T), StreamId);
+            loop_stream(event({reset, Reason}, T), StreamId, Tag, Key, Conn);
+        {Tag, Key, {stop_sending, StreamId, ErrorCode}} ->
+            loop_stream(event({stop_sending, ErrorCode}, T), StreamId, Tag, Key, Conn);
         {'DOWN', CMRef, process, Conn, Reason} ->
-            loop_stream(fire(T, {connection_closed, Reason}), StreamId);
+            loop_stream(fire(T, {connection_closed, Reason}), StreamId, Tag, Key, Conn);
         {livery_local_reset, DiscRef} ->
-            loop_stream(T#t{fired = true}, StreamId);
+            loop_stream(T#t{fired = true}, StreamId, Tag, Key, Conn);
         {livery_on_disconnect, DiscRef, Fun} ->
-            loop_stream(register_disconnect(T, Fun), StreamId);
+            loop_stream(register_disconnect(T, Fun), StreamId, Tag, Key, Conn);
         {livery_body_demand, BodyRef, Bytes} ->
-            loop_stream(credit(T, Bytes), StreamId);
+            loop_stream(credit(T, Bytes), StreamId, Tag, Key, Conn);
         {livery_released, DiscRef} ->
-            loop_stream(T#t{body = finished}, StreamId);
+            loop_stream(T#t{body = finished}, StreamId, Tag, Key, Conn);
         {'DOWN', WMRef, process, Worker, _Reason} ->
             finish(T)
     end.
@@ -310,6 +306,8 @@ event({trailers, Headers}, T) ->
 event({reset, Reason}, T) ->
     send(T, {reset, Reason}),
     fire(T#t{body = finished}, Reason);
+event({stop_sending, Reason}, T) ->
+    fire(T, {stop_sending, Reason});
 event(ignore, T) ->
     T.
 

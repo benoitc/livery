@@ -108,7 +108,8 @@ You do not call it directly.
     workers = #{} :: #{reference() => term()},
     refs = #{} :: #{reference() => term()},
     draining = #{} :: #{term() => true},
-    draining_order = queue:new() :: queue:queue(term())
+    draining_order = queue:new() :: queue:queue(term()),
+    draining_qlen = 0 :: non_neg_integer()
 }).
 
 -type stream_state() :: #s{}.
@@ -495,12 +496,10 @@ update_by_ref(Ref, Fun, #c{refs = Refs, streams = Streams} = C) ->
 %% Connection teardown
 %%====================================================================
 
--spec owner_down(state()) -> state().
 owner_down(#c{on_owner_down = OnOwnerDown} = C) ->
     call_zero(OnOwnerDown),
     conn_closed(owner_down, C#c{forward_other = undefined, forward_mref = undefined}).
 
--spec conn_closed(term(), state()) -> state().
 conn_closed(_Reason, #c{closed = true} = C) ->
     C;
 conn_closed(Reason, #c{streams = Streams} = C) ->
@@ -508,7 +507,6 @@ conn_closed(Reason, #c{streams = Streams} = C) ->
     Streams1 = maps:map(fun(_Id, S) -> close_stream(S, Notice) end, Streams),
     C#c{closed = true, streams = Streams1}.
 
--spec close_stream(stream_state(), term()) -> stream_state().
 close_stream(#s{body = {accepting, _}} = S, Notice) ->
     send(S, {reset, Notice}),
     fire_stream(S#s{body = finished}, Notice);
@@ -519,37 +517,30 @@ close_stream(S, Notice) ->
 %% Helpers
 %%====================================================================
 
--spec maybe_monitor(pid() | undefined) -> reference() | undefined.
 maybe_monitor(Pid) when is_pid(Pid) -> erlang:monitor(process, Pid);
 maybe_monitor(_) -> undefined.
 
--spec maybe_demonitor(reference() | undefined) -> ok.
 maybe_demonitor(Ref) when is_reference(Ref) ->
     erlang:demonitor(Ref, [flush]),
     ok;
 maybe_demonitor(_) ->
     ok.
 
--spec dropped_after(boolean()) -> dropping | dropped.
 dropped_after(true) -> dropped;
 dropped_after(false) -> dropping.
 
--spec send(stream_state(), term()) -> true.
 send(#s{worker = Worker, ref = Ref}, Msg) ->
     Worker ! {livery_body, Ref, Msg},
     true.
 
--spec fire_stream(stream_state(), term()) -> stream_state().
 fire_stream(#s{fired = Fired, worker = Worker, ref = Ref, callbacks = Cbs} = S, Reason) ->
     S#s{fired = livery_disconnect:fire_once(Fired, Worker, Ref, Reason, Cbs)}.
 
--spec abandoned(term(), term(), state()) -> state().
 abandoned(StreamId, Body, C) when Body =:= dropping; is_tuple(Body) ->
     abandon_stream(StreamId, C);
 abandoned(_StreamId, _Body, C) ->
     C.
 
--spec abandon_stream(term(), state()) -> state().
 abandon_stream(StreamId, C) ->
     stop_client(StreamId, C#c.on_abandoned),
     track_draining(StreamId, C).
@@ -557,35 +548,49 @@ abandon_stream(StreamId, C) ->
 %% Remember a non-released HTTP stream whose body has not finished yet so
 %% trailing wire chunks are dropped rather than forwarded to `forward_other'.
 %% Bounded to `?MAX_DRAINING' entries so memory never grows without limit.
--spec track_draining(term(), state()) -> state().
 track_draining(_StreamId, #c{forward_other = undefined} = C) ->
     C;
 track_draining(StreamId, #c{draining = Draining} = C) when is_map_key(StreamId, Draining) ->
     C;
-track_draining(StreamId, #c{draining = Draining, draining_order = Order} = C) ->
-    {Draining1, Order1} = evict_draining(Draining, Order),
+track_draining(
+    StreamId, #c{draining = Draining, draining_order = Order0, draining_qlen = QLen0} = C
+) ->
+    {Order1, QLen1} = compact_draining(Draining, Order0, QLen0),
+    {Draining1, Order2, QLen2} = evict_draining(Draining, Order1, QLen1),
     C#c{
         draining = Draining1#{StreamId => true},
-        draining_order = queue:in(StreamId, Order1)
+        draining_order = queue:in(StreamId, Order2),
+        draining_qlen = QLen2 + 1
     }.
 
--spec evict_draining(#{term() => true}, queue:queue(term())) ->
-    {#{term() => true}, queue:queue(term())}.
-evict_draining(Draining, Order) when map_size(Draining) < ?MAX_DRAINING ->
-    {Draining, Order};
-evict_draining(Draining, Order) ->
+%% Drop stale finished stream IDs from `draining_order' once it reaches
+%% `2 * ?MAX_DRAINING', bounding queue memory even when one stream stays
+%% open indefinitely while others finish.
+compact_draining(Draining, Order, QLen) when QLen >= 2 * ?MAX_DRAINING ->
+    Live = [Id || Id <- queue:to_list(Order), is_map_key(Id, Draining)],
+    {queue:from_list(Live), length(Live)};
+compact_draining(_Draining, Order, QLen) ->
+    {Order, QLen}.
+
+evict_draining(Draining, Order, QLen) when map_size(Draining) < ?MAX_DRAINING ->
+    {Draining, Order, QLen};
+evict_draining(Draining, Order, QLen) ->
     case queue:out(Order) of
         {{value, OldId}, Order1} ->
-            evict_draining(maps:remove(OldId, Draining), Order1);
+            evict_draining(maps:remove(OldId, Draining), Order1, max(0, QLen - 1));
         {empty, Order1} ->
-            {Draining, Order1}
+            {Draining, Order1, 0}
     end.
 
--spec forward_or_drop(term(), term(), boolean(), state()) -> state().
 forward_or_drop(StreamId, _Event, true, #c{draining = Draining} = C) when
     is_map_key(StreamId, Draining)
 ->
-    C#c{draining = maps:remove(StreamId, Draining)};
+    case maps:remove(StreamId, Draining) of
+        Empty when map_size(Empty) =:= 0 ->
+            C#c{draining = Empty, draining_order = queue:new(), draining_qlen = 0};
+        Draining1 ->
+            C#c{draining = Draining1}
+    end;
 forward_or_drop(StreamId, _Event, false, #c{draining = Draining} = C) when
     is_map_key(StreamId, Draining)
 ->
@@ -594,21 +599,18 @@ forward_or_drop(_StreamId, Event, _Done, C) ->
     forward(Event, C),
     C.
 
--spec stop_client(term(), none | fun((term()) -> term())) -> ok.
 stop_client(StreamId, OnAbandoned) when is_function(OnAbandoned, 1) ->
     _ = OnAbandoned(StreamId),
     ok;
 stop_client(_StreamId, _OnAbandoned) ->
     ok.
 
--spec call_zero(none | fun(() -> term())) -> ok.
 call_zero(Fun) when is_function(Fun, 0) ->
     _ = Fun(),
     ok;
 call_zero(_) ->
     ok.
 
--spec forward_request(term(), binary(), binary(), [{binary(), binary()}], boolean(), state()) -> ok.
 forward_request(_StreamId, _Method, _Path, _Headers, _EndStream, #c{forward_other = undefined}) ->
     ok;
 forward_request(StreamId, Method, Path, Headers, EndStream, #c{forward_req_end = true} = C) ->
@@ -616,14 +618,12 @@ forward_request(StreamId, Method, Path, Headers, EndStream, #c{forward_req_end =
 forward_request(StreamId, Method, Path, Headers, _EndStream, C) ->
     forward({request, StreamId, Method, Path, Headers}, C).
 
--spec forward(term(), state()) -> ok.
 forward(_Event, #c{forward_other = undefined}) ->
     ok;
 forward(Event, #c{forward_other = Pid, tag = Tag, conn = Conn}) ->
     Pid ! {Tag, Conn, Event},
     ok.
 
--spec overloaded(module(), livery_adapter:stream()) -> ok.
 overloaded(Adapter, Stream) ->
     _ = Adapter:send_headers(
         Stream,

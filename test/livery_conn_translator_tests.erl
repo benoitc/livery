@@ -63,7 +63,8 @@ conn_translator_test_() ->
             fun stop_sending_fires_disconnect_without_ending_request_body/0,
             fun connection_close_unblocks_infinity_body_read_and_livery_timeout/0,
             fun concurrent_multiplexed_uploads_with_one_stream_reset/0,
-            fun admission_refusal_during_active_uploads/0
+            fun admission_refusal_during_active_uploads/0,
+            fun draining_order_stays_bounded_under_steady_churn/0
         ]}.
 
 stop_sup(Pid) ->
@@ -986,6 +987,82 @@ admission_refusal_during_active_uploads() ->
     ?assertEqual(<<"abcd!">>, recv_body(C, 1)),
     ?assertEqual(<<"wxyz?">>, recv_body(C, 3)),
     close_and_wait(C).
+
+draining_order_stays_bounded_under_steady_churn() ->
+    Test = self(),
+    Owner = spawn_link(fun() -> drain_probe_owner(Test, 0) end),
+    Handler = fun(_Req) -> livery_resp:text(200, <<"fast">>) end,
+    C = start_conn(Handler, #{
+        forward_other => Owner,
+        on_abandoned => fun(Sid) -> Test ! {abandoned, Sid} end
+    }),
+    #{pid := Translator} = C,
+    %% Phase 1: 2,000 sequential abandoned-then-finished streams. map_size
+    %% never exceeds 1, so draining_order must not retain dead entries.
+    abandon_and_finish_many(C, 1, 2000),
+    Mem1 = sync_and_memory(C, Owner, Translator),
+    ?assert(Mem1 < 32768),
+    %% Phase 2: pin stream 0 open (never sends FIN), then churn 3,000 more
+    %% abandoned-then-finished streams behind it. Compaction must keep the
+    %% queue bounded while preserving stream 0 in the draining set.
+    wire(C, {request, 0, <<"POST">>, <<"/pin">>, [], false}),
+    receive
+        {abandoned, 0} -> ok
+    after 1000 -> error(pin_not_abandoned)
+    end,
+    abandon_and_finish_many(C, 2001, 5000),
+    Mem2 = sync_and_memory(C, Owner, Translator),
+    ?assert(Mem2 < 32768),
+    %% Stream 0 is still tracked and drops trailing chunks; unrelated events
+    %% still reach Owner.
+    wire(C, {data, 0, <<"late">>, true}),
+    Owner ! {get_data_leaks, Test},
+    receive
+        {data_leaks, Leaks} -> ?assertEqual(0, Leaks)
+    after 1000 -> error(no_leak_count)
+    end,
+    close_and_wait(C),
+    unlink(Owner),
+    exit(Owner, kill).
+
+abandon_and_finish_many(C, From, To) ->
+    lists:foreach(
+        fun(I) ->
+            Sid = I * 4,
+            wire(C, {request, Sid, <<"POST">>, <<"/x">>, [], false}),
+            receive
+                {abandoned, Sid} -> ok
+            after 2000 -> error({not_abandoned, Sid})
+            end,
+            wire(C, {data, Sid, <<"tail">>, true})
+        end,
+        lists:seq(From, To)
+    ).
+
+sync_and_memory(C, _Owner, Translator) ->
+    SyncRef = make_ref(),
+    wire(C, {sync_probe, SyncRef}),
+    receive
+        {sync_ack, SyncRef} -> ok
+    after 2000 -> error(sync_timeout)
+    end,
+    erlang:garbage_collect(Translator),
+    {memory, Mem} = process_info(Translator, memory),
+    Mem.
+
+drain_probe_owner(Test, DataLeaks) ->
+    receive
+        {?TAG, _, {data, _, _, _}} ->
+            drain_probe_owner(Test, DataLeaks + 1);
+        {?TAG, _, {sync_probe, Ref}} ->
+            Test ! {sync_ack, Ref},
+            drain_probe_owner(Test, DataLeaks);
+        {get_data_leaks, From} ->
+            From ! {data_leaks, DataLeaks},
+            drain_probe_owner(Test, DataLeaks);
+        _ ->
+            drain_probe_owner(Test, DataLeaks)
+    end.
 
 recv_body(#{run_ref := RunRef}, StreamId) ->
     receive

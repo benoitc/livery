@@ -52,7 +52,9 @@
     peer_updates_after_migration/1,
     custom_owner_receives_requests_and_events_in_order/1,
     custom_owner_death_closes_connection/1,
-    custom_handler_override_preserves_default_request_shape/1
+    custom_handler_override_preserves_default_request_shape/1,
+    client_stop_sending_cancels_response_stream/1,
+    client_stop_sending_preserves_open_request_body/1
 ]).
 
 %%====================================================================
@@ -91,7 +93,9 @@ all() ->
         peer_updates_after_migration,
         custom_owner_receives_requests_and_events_in_order,
         custom_owner_death_closes_connection,
-        custom_handler_override_preserves_default_request_shape
+        custom_handler_override_preserves_default_request_shape,
+        client_stop_sending_cancels_response_stream,
+        client_stop_sending_preserves_open_request_body
     ].
 
 init_per_suite(Config) ->
@@ -583,6 +587,53 @@ await_h3_closed(Conn, Timeout) ->
         ct:fail(h3_connection_did_not_close_on_owner_death)
     end.
 
+%% RFC 9114 Section 4.1.1: a client cancelling a completed-send GET stream
+%% sends QUIC STOP_SENDING (with no RESET_STREAM). The server worker must
+%% receive {livery_disconnect, _, {stop_sending, Code}} and run on_disconnect.
+client_stop_sending_cancels_response_stream(Config) ->
+    {ok, Conn, StreamId} = open_request(Config, <<"GET">>),
+    try
+        receive
+            handler_ready -> ok
+        after 5000 -> ct:fail(handler_did_not_start)
+        end,
+        ok = quic:stop_sending(quic_h3:get_quic_conn(Conn), StreamId, 16#10c),
+        receive
+            {disc_msg, {stop_sending, 16#10c}} -> ok
+        after 5000 -> ct:fail(no_stop_sending_disconnect_msg)
+        end,
+        receive
+            cancelled -> ok
+        after 5000 -> ct:fail(no_stop_sending_callback)
+        end
+    after
+        catch quic_h3:close(Conn)
+    end.
+
+%% RFC 9114 Section 4.1.1: STOP_SENDING cancels only the response direction.
+%% An open incoming request body on the same stream must still be readable.
+client_stop_sending_preserves_open_request_body(Config) ->
+    {ok, Conn, StreamId} = open_request(Config, <<"POST">>),
+    try
+        receive
+            handler_ready -> ok
+        after 5000 -> ct:fail(handler_did_not_start)
+        end,
+        ok = quic:stop_sending(quic_h3:get_quic_conn(Conn), StreamId, 16#10c),
+        receive
+            {disc_msg, {stop_sending, 16#10c}} -> ok
+        after 5000 -> ct:fail(no_stop_sending_disconnect_msg)
+        end,
+        ok = quic_h3:send_data(Conn, StreamId, <<"after-stop-sending">>, true),
+        receive
+            {body_read, {ok, <<"after-stop-sending">>, _}} -> ok;
+            {body_read, Other} -> ct:fail({unexpected_body_read, Other})
+        after 5000 -> ct:fail(no_body_read_after_stop_sending)
+        end
+    after
+        catch quic_h3:close(Conn)
+    end.
+
 %% The handler crashes after its first event. The response has started,
 %% so it cannot become a 500: the stream is reset (RFC 9114 section
 %% 4.1.1) and no second response is written on it.
@@ -716,6 +767,33 @@ handler_for(TC) when
                     iolist_to_binary(io_lib:format("~p", [Other]))
             end,
         livery_resp:text(200, Body)
+    end;
+handler_for(client_stop_sending_cancels_response_stream) ->
+    Test = self(),
+    fun(R) ->
+        ok = livery_req:on_disconnect(R, fun() -> Test ! cancelled end),
+        livery_resp:stream(200, [], fun(Emit) ->
+            _ = Emit(<<"start">>),
+            Test ! handler_ready,
+            Tag = livery_req:disconnect_tag(),
+            receive
+                {Tag, _, Reason} -> Test ! {disc_msg, Reason}
+            after 10000 -> ok
+            end
+        end)
+    end;
+handler_for(client_stop_sending_preserves_open_request_body) ->
+    Test = self(),
+    fun(R) ->
+        Test ! handler_ready,
+        Tag = livery_req:disconnect_tag(),
+        receive
+            {Tag, _, Reason} -> Test ! {disc_msg, Reason}
+        after 10000 -> Test ! disc_timeout
+        end,
+        {stream, Reader} = livery_req:body(R),
+        Test ! {body_read, livery_body:read_all(Reader, 5000)},
+        livery_resp:empty(204)
     end;
 handler_for(custom_owner_receives_requests_and_events_in_order) ->
     fun(R) ->

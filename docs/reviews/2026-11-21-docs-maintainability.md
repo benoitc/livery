@@ -4,6 +4,34 @@ Review of `main` at 96be7aa (after 0.14.1, with #122 and #123 merged; #124
 open), made on 2026-11-21 before the next release. It is the first review
 of Livery; the next one updates this file. Nothing in `src/` was changed.
 
+## Update before 0.19.0
+
+Rechecked on 2026-12-30 on `main` at cfe1b03 (#138, per-connection H2/H3
+translator, H3 response coalescing, single-chunk body delivery,
+single-pass route matching, and wire bumps to h2 0.22.0, quic 3.6.0,
+webtransport 0.5.18, and hackney 4.15.2). Now 100 modules (adding
+internal `livery_conn_translator`, grouped under Runtime in
+`rebar.config` and listed with `livery_conn_translator_tests` in the
+code map), 55 guides, and 18 concept and contributor pages, all
+reachable from the docs index and the sidebar.
+
+Docs updated to stay aligned with the implementation:
+
+- `AGENTS.md`, `docs/concepts/architecture.md`,
+  `docs/concepts/request-lifecycle.md`,
+  `docs/concepts/streaming-and-backpressure.md`, and
+  `docs/contributing/code-map.md`: describe `livery_conn_translator`
+  for HTTP/2 and HTTP/3 alongside `livery_translator` for HTTP/1.1, and
+  document the `{data_eof, IoData}` body message.
+
+All Erlang snippets and `livery_*` references pass `livery_docs_SUITE`,
+and `rebar3 ex_doc` builds cleanly.
+
+No new finding. Still open, unchanged: the two items in
+`docs/features.md` and item 2 from the 0.17.2 update.
+
+Recommendation for this release: nothing blocks 0.19.0.
+
 ## Update before 0.18.1
 
 Rechecked on 2026-12-29 on `main` at 4d24501 (#136, streamed empty

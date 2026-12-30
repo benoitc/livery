@@ -119,6 +119,7 @@ A large upload arrives the same way, as messages on the worker's mailbox:
 
 ```text
 {livery_body, Ref, {data, IoData}}
+{livery_body, Ref, {data_eof, IoData}}
 {livery_body, Ref, {trailers, [{Name, Value}]}}
 {livery_body, Ref, eof}
 {livery_body, Ref, {reset, Reason}}
@@ -173,9 +174,10 @@ retry the same chunk, `{error, closed}` or `{error, send_timeout}`
 means give up.
 
 **Inbound.** You do nothing: as `livery_body:read/2` hands you chunks,
-`livery_translator` batches the flow-control credit (up to half the
-stream window) and returns it to the wire library, which lets the client
-send that many more bytes without a round-trip per small read. The
+`livery_translator` (HTTP/1.1) and `livery_conn_translator` (HTTP/2 and
+HTTP/3) batch the flow-control credit (up to half the stream window)
+and return it to the wire library, which lets the client send that many
+more bytes without a round-trip per small read. The
 client can send one flow window ahead of what your handler has read
 (64 KiB on HTTP/1.1 and per stream on HTTP/2 by default, with a 1 MiB
 HTTP/2 connection window shared across concurrent streams, and 512 KiB

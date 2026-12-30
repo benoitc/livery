@@ -56,7 +56,8 @@ conn_translator_test_() ->
             fun disconnect_fans_out_on_connection_close_and_stream_reset/0,
             fun goaway_callback_and_trailers/0,
             fun overload_answers_503_and_stops_client/0,
-            fun await_and_run_preserves_first_event_and_exits_on_guard_down/0
+            fun await_and_run_preserves_first_event_and_exits_on_guard_down/0,
+            fun forward_other_delivers_non_http_and_unmatched_events/0
         ]}.
 
 stop_sup(Pid) ->
@@ -412,6 +413,54 @@ await_and_run_preserves_first_event_and_exits_on_guard_down() ->
     receive
         {'DOWN', MRef2, process, Owner2, normal} -> ok
     after 1000 -> error(owner2_did_not_exit)
+    end.
+
+forward_other_delivers_non_http_and_unmatched_events() ->
+    Test = self(),
+    Handler = fun(Req) ->
+        {stream, Reader} = livery_req:body(Req),
+        {ok, Body, _} = livery_body:read_all(Reader, 2000),
+        livery_resp:text(200, Body)
+    end,
+    C = start_conn(Handler, #{
+        forward_other => Test,
+        on_goaway => fun() -> Test ! goaway_cb end
+    }),
+    Conn = maps:get(conn, C),
+    wire(C, {request, 0, <<"POST">>, <<"/http">>, []}),
+    wire(C, {data, 0, <<"ok">>, true}),
+    %% Non-HTTP and unmatched stream events (e.g. WebTransport streams and
+    %% datagrams) must be forwarded; active HTTP stream data must not.
+    wire(C, {datagram, 0, <<"dg">>}),
+    wire(C, {data, 99, <<"wt-data">>, false}),
+    wire(C, {trailers, 99, [{<<"x">>, <<"y">>}]}),
+    wire(C, {stream_reset, 99, 0}),
+    wire(C, {goaway, 4}),
+    wire(C, {closed, normal}),
+    ?assertEqual(<<"ok">>, recv_body(C, 0)),
+    ?assertEqual(ok, expect_forwarded(Conn, {datagram, 0, <<"dg">>})),
+    ?assertEqual(ok, expect_forwarded(Conn, {data, 99, <<"wt-data">>, false})),
+    ?assertEqual(ok, expect_forwarded(Conn, {trailers, 99, [{<<"x">>, <<"y">>}]})),
+    ?assertEqual(ok, expect_forwarded(Conn, {stream_reset, 99, 0})),
+    ?assertEqual(ok, expect_forwarded(Conn, {goaway, 4})),
+    ?assertEqual(ok, expect_forwarded(Conn, {closed, normal})),
+    receive
+        goaway_cb -> ok
+    after 1000 -> error(no_goaway_cb)
+    end,
+    ?assertEqual(
+        none,
+        receive
+            {?TAG, Conn, {data, 0, _, _}} -> leaked
+        after 50 -> none
+        end
+    ),
+    close_and_wait(C).
+
+expect_forwarded(Conn, Event) ->
+    receive
+        {?TAG, Conn, Event} -> ok
+    after 1000 -> error({not_forwarded, Event})
     end.
 
 recv_body(#{run_ref := RunRef}, StreamId) ->

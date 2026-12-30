@@ -3,20 +3,20 @@
 HTTP/3 adapter on top of the `quic` library's `quic_h3` subsystem.
 
 Starts a `quic_h3` server bound to a Livery middleware stack and
-handler. `quic_h3` runs the handler fun in a process of its own for
-every request. In that process the adapter, as `livery_h1` and
-`livery_h2` do:
+handler. Each accepted QUIC connection spawns one owner process running
+`livery_conn_translator` (`handler => none`, `request_end_stream => true`),
+which:
 
-1. Builds a `#livery_req{}` from the method, path, and headers
-   delivered by `quic_h3`.
-2. Registers the process as the stream handler
-   (`quic_h3:set_stream_handler/4`), so the stream's body and trailer
-   events, and any that arrived earlier, come to it. A stream already
-   gone gets no worker.
-3. Hands over to `livery_translator`, which starts the
-   `livery_req_proc` worker and turns the `{quic_h3, Conn, _}` events
-   into the `{livery_body, Ref, _}` messages the worker reads via
-   `livery_body`, until the worker exits.
+1. Caches the `quic` connection pid and peer address once per connection.
+2. Builds a `#livery_req{}` and spawns one `livery_req_proc` worker for
+   each inbound request (skipping body messages when `END_STREAM` arrived
+   with `HEADERS`).
+3. Routes `{quic_h3, Conn, {data | trailers | stream_reset, StreamId, ...}}`
+   into `{livery_body, Ref, _}` messages for each active stream's worker,
+   enforces `max_body`, and batches `quic_h3:consume/3` flow-control
+   credit. Any non-HTTP connection events (such as WebTransport extension
+   streams and datagrams) are forwarded to a caller-supplied `owner` when
+   `connection_handler` returned one.
 
 Response emission goes through `livery:emit/3` and lands on the
 adapter callbacks, which call into `quic_h3:respond/5` (for full
@@ -497,7 +497,8 @@ build_h3_opts(Opts, Stack, Handler) ->
         cert => maps:get(cert, Opts),
         key => maps:get(key, Opts),
         quic_opts => QuicOpts,
-        handler => make_handler_fun(BaseCtx),
+        handler => none,
+        request_end_stream => true,
         connection_handler => make_connection_handler(BaseCtx, UserConnHandler)
     },
     copy_keys(
@@ -572,25 +573,13 @@ copy_keys([K | Rest], Src, Dst) ->
         error -> copy_keys(Rest, Src, Dst)
     end.
 
--spec make_handler_fun(map()) ->
-    fun(
-        (
-            pid(),
-            non_neg_integer(),
-            binary(),
-            binary(),
-            [{binary(), binary()}]
-        ) -> ok
-    ).
-make_handler_fun(Ctx) ->
-    fun(Conn, StreamId, Method, Path, Headers) ->
-        serve_request(Conn, StreamId, Method, Path, Headers, Ctx)
-    end.
-
 %% Cache `QuicConn' and the peer address once per accepted QUIC connection
-%% so requests do not issue synchronous `get_quic_conn' and `peername'
-%% calls on every stream. Composes with any caller-supplied
-%% `connection_handler'.
+%% and run one `livery_conn_translator' per connection (`handler => none`,
+%% `request_end_stream => true') so requests spawn only the worker process
+%% and skip per-request `set_stream_handler/4' calls. Composes with any
+%% caller-supplied `connection_handler': when that callback provides an
+%% `owner' (e.g. `webtransport:h3_settings/0'), non-HTTP connection events
+%% are forwarded to it.
 -spec make_connection_handler(map(), fun((pid()) -> map()) | undefined) ->
     fun((pid()) -> map()).
 make_connection_handler(BaseCtx, UserConnHandler) ->
@@ -600,107 +589,116 @@ make_connection_handler(BaseCtx, UserConnHandler) ->
                 undefined -> #{};
                 Fun -> Fun(QuicConn)
             end,
-        case maps:is_key(handler, Overrides) of
-            true ->
-                Overrides;
-            false ->
-                ConnCtx = BaseCtx#{
-                    quic_conn => QuicConn,
-                    peer => quic_peer(QuicConn)
-                },
-                Overrides#{handler => make_handler_fun(ConnCtx)}
+        apply_conn_overrides(Overrides, BaseCtx, QuicConn)
+    end.
+
+-spec apply_conn_overrides(map(), map(), pid()) -> map().
+apply_conn_overrides(Overrides, BaseCtx, QuicConn) ->
+    case maps:is_key(handler, Overrides) of
+        true ->
+            Overrides;
+        false ->
+            ConnCtx = BaseCtx#{
+                quic_conn => QuicConn,
+                peer => quic_peer(QuicConn),
+                forward_other => maps:get(owner, Overrides, undefined)
+            },
+            Owner = spawn_conn_owner(QuicConn, ConnCtx),
+            Overrides#{
+                owner => Owner,
+                handler => none,
+                request_end_stream => true
+            }
+    end.
+
+-spec spawn_conn_owner(pid(), map()) -> pid().
+spawn_conn_owner(QuicConn, ConnCtx) ->
+    spawn(fun() ->
+        livery_conn_translator:await_and_run(
+            quic_h3,
+            QuicConn,
+            fun(H3Conn) -> conn_translator_opts(H3Conn, QuicConn, ConnCtx) end
+        )
+    end).
+
+-spec conn_translator_opts(pid(), pid(), map()) -> livery_conn_translator:opts().
+conn_translator_opts(H3Conn, QuicConn, ConnCtx) ->
+    #{
+        stack := Stack,
+        handler := Handler,
+        max_body := MaxBody,
+        config := Config,
+        credit_threshold := CreditThreshold,
+        forward_other := ForwardOther
+    } = ConnCtx,
+    #{
+        tag => quic_h3,
+        conn => H3Conn,
+        adapter => ?MODULE,
+        stack => Stack,
+        handler => Handler,
+        max_body => MaxBody,
+        config => Config,
+        credit_threshold => CreditThreshold,
+        forward_other => ForwardOther,
+        build_request => fun(StreamId, Method, Path, Headers) ->
+            build_conn_request(H3Conn, StreamId, Method, Path, Headers, ConnCtx)
+        end,
+        %% Flow control: credit is granted only as the handler reads,
+        %% batched up to 32 KiB (or half the stream window when smaller)
+        %% to reduce sync consume calls.
+        credit => fun(StreamId, Bytes) ->
+            closed_guard(fun() -> quic_h3:consume(H3Conn, StreamId, Bytes) end)
+        end,
+        %% The response is out; STOP_SENDING tells the client to stop
+        %% sending the rest (RFC 9114 Section 4.1.1).
+        on_abandoned => fun(StreamId) ->
+            quic:stop_sending(QuicConn, StreamId, ?H3_NO_ERROR)
         end
-    end.
+    }.
 
-%% Runs in the process quic_h3 spawned for the request, which becomes
-%% the request's translator (livery_translator). It registers first:
-%% quic_h3 then replays what already arrived into this mailbox, in order.
-%% A stream that is already gone (the client left) gets no worker.
--spec serve_request(
-    pid(), non_neg_integer(), binary(), binary(), [{binary(), binary()}], map()
-) -> ok.
-serve_request(Conn, StreamId, Method, Path, Headers, Ctx) ->
-    #{credit_threshold := CreditThreshold} = Ctx,
-    {RawPath, RawQuery} = livery_translator:split_query(
-        livery_translator:request_target(Method, Path, Headers)
-    ),
-    %% Register before anything else: until then quic_h3 grants the
-    %% client credit on its own, so the shorter that stretch, the tighter
-    %% the flow control.
-    Registered = set_stream_handler(Conn, StreamId, self(), manual),
-    case Registered of
-        {error, _} ->
-            ok;
-        _ ->
-            Req = build_req(Conn, StreamId, Method, RawPath, Headers, Ctx),
-            livery_translator:serve(Req, Ctx#{
-                adapter => ?MODULE,
-                stream => {Conn, StreamId},
-                raw_query => RawQuery,
-                wire => #{
-                    tag => quic_h3,
-                    key => Conn,
-                    stream_id => StreamId,
-                    conn => Conn,
-                    %% Flow control: credit is granted only as the handler
-                    %% reads, batched up to 32 KiB (or half the stream window
-                    %% when smaller) to reduce sync consume calls.
-                    credit => fun(Bytes) ->
-                        closed_guard(fun() -> quic_h3:consume(Conn, StreamId, Bytes) end)
-                    end,
-                    credit_threshold => CreditThreshold,
-                    %% The response is out; STOP_SENDING tells the client to
-                    %% stop sending the rest (RFC 9114 Section 4.1.1). The
-                    %% client answers with RESET_STREAM, which makes quic_h3
-                    %% drop the stream.
-                    on_abandoned => fun() -> stop_sending(Conn, StreamId, Ctx) end
-                }
-            })
-    end.
-
--spec stop_sending(pid(), non_neg_integer(), map()) -> term().
-stop_sending(_Conn, StreamId, #{quic_conn := QuicConn}) ->
-    quic:stop_sending(QuicConn, StreamId, ?H3_NO_ERROR);
-stop_sending(Conn, StreamId, _Ctx) ->
-    quic:stop_sending(quic_h3:get_quic_conn(Conn), StreamId, ?H3_NO_ERROR).
-
--spec build_req(
+-spec build_conn_request(
     pid(),
     non_neg_integer(),
     binary(),
     binary(),
     [{binary(), binary()}],
     map()
-) -> livery_req:req().
-build_req(Conn, StreamId, Method, Path, Headers, Ctx) ->
+) -> {livery_req:req(), stream(), binary()}.
+build_conn_request(
+    Conn,
+    StreamId,
+    Method,
+    Path,
+    Headers,
+    #{quic_conn := QuicConn, peer := Peer, wants_client_cert := WantsCert}
+) ->
+    {RawPath, RawQuery} = livery_translator:split_query(
+        livery_translator:request_target(Method, Path, Headers)
+    ),
     %% RFC 9114 section 4.2 enforces lowercase header names on the wire.
-    #livery_req{
+    Req = #livery_req{
         protocol = h3,
         method = Method,
         %% HTTP/3 always runs over TLS.
         scheme = header_value(<<":scheme">>, Headers, <<"https">>),
         authority = header_value(<<":authority">>, Headers, <<>>),
-        path = Path,
+        path = RawPath,
         headers = Headers,
         adapter = ?MODULE,
         stream = {Conn, StreamId},
         engine_pid = Conn,
-        peer = req_peer(Conn, Ctx),
+        peer = Peer,
         %% HTTP/3 always runs over TLS, so the map is always there.
-        tls = req_tls(Conn, Ctx)
-    }.
+        tls = req_tls(QuicConn, WantsCert)
+    },
+    {Req, {Conn, StreamId}, RawQuery}.
 
--spec req_peer(pid(), map()) -> {inet:ip_address(), inet:port_number()} | undefined.
-req_peer(_Conn, #{peer := Peer}) -> Peer;
-req_peer(Conn, _Ctx) -> h3_peer(Conn).
-
--spec req_tls(pid(), map()) -> livery_tls:info().
-req_tls(_Conn, #{wants_client_cert := false}) ->
+-spec req_tls(pid(), boolean()) -> livery_tls:info().
+req_tls(_QuicConn, false) ->
     #{verified => false};
-req_tls(_Conn, #{quic_conn := QuicConn}) ->
-    livery_tls:peer(fun() -> quic:peercert(QuicConn) end);
-req_tls(Conn, _Ctx) ->
-    livery_tls:peer(fun() -> quic:peercert(quic_h3:get_quic_conn(Conn)) end).
+req_tls(QuicConn, true) ->
+    livery_tls:peer(fun() -> quic:peercert(QuicConn) end).
 
 -spec header_value(binary(), [{binary(), binary()}], binary()) -> binary().
 header_value(Name, Headers, Default) ->

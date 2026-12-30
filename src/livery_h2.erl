@@ -146,14 +146,20 @@ stop(Listener) ->
     livery_adapter:send_result().
 send_headers({Conn, StreamId, _Alpn}, Status, Headers, Opts) ->
     closed_guard(fun() ->
-        case h2:send_response(Conn, StreamId, Status, Headers) of
-            ok ->
-                case maps:get(end_stream, Opts, false) of
-                    true -> h2:send_data(Conn, StreamId, <<>>, true);
-                    false -> ok
+        case maps:get(end_stream, Opts, false) of
+            true when Status >= 200 ->
+                %% Single HEADERS(END_STREAM) frame via h2:respond/5 so empty
+                %% responses (204, 304, HEAD, 503 overload) take one batched
+                %% call instead of send_response/4 + send_data(<<>>, true).
+                %% CONNECT streams automatically fall back inside h2:respond/5.
+                h2:respond(Conn, StreamId, Status, Headers, <<>>);
+            true ->
+                case h2:send_response(Conn, StreamId, Status, Headers) of
+                    ok -> h2:send_data(Conn, StreamId, <<>>, true);
+                    Other -> Other
                 end;
-            Other ->
-                Other
+            false ->
+                h2:send_response(Conn, StreamId, Status, Headers)
         end
     end).
 

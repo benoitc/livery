@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-30
+
+A performance and wire-library release: Livery moves to `h2` 0.22.0,
+`quic` 3.6.0, `webtransport` 0.5.18, and `hackney` 4.15.2, runs HTTP/2
+and HTTP/3 on one shared per-connection translator (`livery_conn_translator`)
+with one worker process per request, coalesces HTTP/3 responses up to
+64 KiB, and trims per-request overhead in body delivery, route matching,
+compression, and worker dispatch. Public APIs and behaviour are
+unchanged.
+
 ### Changed
 
 - Livery now uses `h2` 0.22.0, `quic` 3.6.0, `webtransport` 0.5.18,

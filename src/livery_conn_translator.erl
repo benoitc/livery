@@ -22,7 +22,7 @@ You do not call it directly.
 
 -include("livery.hrl").
 
--export([run/1]).
+-export([run/1, await_and_run/3]).
 
 -export_type([opts/0]).
 
@@ -44,7 +44,10 @@ You do not call it directly.
     build_request := build_request_fun(),
     credit => none | fun((term(), non_neg_integer()) -> term()),
     on_abandoned := none | fun((term()) -> term()),
-    on_goaway => none | fun(() -> term())
+    on_goaway => none | fun(() -> term()),
+    %% Optional first wire event already received before `run/1' started
+    %% (used by `await_and_run/3' so arrival order is preserved).
+    initial_event => {some, term()}
 }.
 
 -record(s, {
@@ -86,7 +89,12 @@ Run the per-connection translator loop until the connection closes and
 all in-flight request workers have exited.
 """.
 -spec run(opts()) -> ok.
-run(
+run(Opts) ->
+    C = init_state(Opts),
+    loop(maybe_initial_event(Opts, C)).
+
+-spec init_state(opts()) -> state().
+init_state(
     #{
         tag := Tag,
         conn := Conn,
@@ -100,7 +108,7 @@ run(
         on_abandoned := OnAbandoned
     } = Opts
 ) ->
-    C = #c{
+    #c{
         tag = Tag,
         conn = Conn,
         cmref = erlang:monitor(process, Conn),
@@ -114,8 +122,32 @@ run(
         credit = maps:get(credit, Opts, none),
         on_abandoned = OnAbandoned,
         on_goaway = maps:get(on_goaway, Opts, none)
-    },
-    loop(C).
+    }.
+
+-spec maybe_initial_event(opts(), state()) -> state().
+maybe_initial_event(#{initial_event := {some, Event}}, C) ->
+    handle_wire(Event, C);
+maybe_initial_event(_Opts, C) ->
+    C.
+
+-doc """
+Wait for the first `{Tag, Conn, Event}` from a connection whose pid is
+created after this owner process starts (as in `quic_h3`'s
+`connection_handler`), then run the translator with that first event
+processed in arrival order. Exits cleanly if `GuardPid` dies before any
+event arrives.
+""".
+-spec await_and_run(atom(), pid(), fun((pid()) -> opts())) -> ok.
+await_and_run(Tag, GuardPid, BuildOpts) when is_atom(Tag), is_pid(GuardPid) ->
+    GRef = erlang:monitor(process, GuardPid),
+    receive
+        {Tag, Conn, FirstEvent} when is_pid(Conn) ->
+            erlang:demonitor(GRef, [flush]),
+            Opts = BuildOpts(Conn),
+            run(Opts#{initial_event => {some, FirstEvent}});
+        {'DOWN', GRef, process, GuardPid, _Reason} ->
+            ok
+    end.
 
 %%====================================================================
 %% Main loop

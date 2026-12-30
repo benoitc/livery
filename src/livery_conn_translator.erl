@@ -45,6 +45,10 @@ You do not call it directly.
     credit => none | fun((term(), non_neg_integer()) -> term()),
     on_abandoned := none | fun((term()) -> term()),
     on_goaway => none | fun(() -> term()),
+    %% Optional process to receive connection events not owned by an active
+    %% HTTP request stream (for example `webtransport_h3_router' receiving
+    %% datagrams and WebTransport extension streams).
+    forward_other => pid() | undefined,
     %% Optional first wire event already received before `run/1' started
     %% (used by `await_and_run/3' so arrival order is preserved).
     initial_event => {some, term()}
@@ -75,6 +79,7 @@ You do not call it directly.
     credit :: none | fun((term(), non_neg_integer()) -> term()),
     on_abandoned :: none | fun((term()) -> term()),
     on_goaway :: none | fun(() -> term()),
+    forward_other :: pid() | undefined,
     closed = false :: boolean(),
     streams = #{} :: #{term() => #s{}},
     workers = #{} :: #{reference() => term()},
@@ -121,7 +126,8 @@ init_state(
         build_request = BuildRequest,
         credit = maps:get(credit, Opts, none),
         on_abandoned = OnAbandoned,
-        on_goaway = maps:get(on_goaway, Opts, none)
+        on_goaway = maps:get(on_goaway, Opts, none),
+        forward_other = maps:get(forward_other, Opts, undefined)
     }.
 
 -spec maybe_initial_event(opts(), state()) -> state().
@@ -193,12 +199,19 @@ handle_wire({trailers, StreamId, Trailers}, C) ->
     on_trailers(StreamId, Trailers, C);
 handle_wire({stream_reset, StreamId, Reason}, C) ->
     on_reset(StreamId, Reason, C);
-handle_wire({goaway, _LastStreamId, _ErrorCode}, C) ->
+handle_wire({goaway, _LastStreamId, _ErrorCode} = Event, C) ->
     call_goaway(C#c.on_goaway),
+    forward(Event, C),
     C;
-handle_wire({closed, Reason}, C) ->
+handle_wire({goaway, _Id} = Event, C) ->
+    call_goaway(C#c.on_goaway),
+    forward(Event, C),
+    C;
+handle_wire({closed, Reason} = Event, C) ->
+    forward(Event, C),
     conn_closed(Reason, C);
-handle_wire(_Other, C) ->
+handle_wire(Other, C) ->
+    forward(Other, C),
     C.
 
 %%====================================================================
@@ -308,6 +321,7 @@ on_data(StreamId, Chunk, Fin, #c{streams = Streams, max = Max} = C) ->
             S1 = handle_data(Chunk, Fin, Max, S),
             C#c{streams = Streams#{StreamId := S1}};
         error ->
+            forward({data, StreamId, Chunk, Fin}, C),
             C
     end.
 
@@ -342,6 +356,7 @@ on_trailers(StreamId, Trailers, #c{streams = Streams} = C) ->
             send(S, {trailers, Trailers}),
             C#c{streams = Streams#{StreamId := S#s{body = finished}}};
         error ->
+            forward({trailers, StreamId, Trailers}, C),
             C
     end.
 
@@ -353,6 +368,7 @@ on_reset(StreamId, Reason, #c{streams = Streams} = C) ->
             S1 = fire_stream(S#s{body = finished}, Reason),
             C#c{streams = Streams#{StreamId := S1}};
         error ->
+            forward({stream_reset, StreamId, Reason}, C),
             C
     end.
 
@@ -464,6 +480,13 @@ call_goaway(Fun) when is_function(Fun, 0) ->
     _ = Fun(),
     ok;
 call_goaway(_) ->
+    ok.
+
+-spec forward(term(), state()) -> ok.
+forward(_Event, #c{forward_other = undefined}) ->
+    ok;
+forward(Event, #c{forward_other = Pid, tag = Tag, conn = Conn}) ->
+    Pid ! {Tag, Conn, Event},
     ok.
 
 -spec overloaded(module(), livery_adapter:stream()) -> ok.

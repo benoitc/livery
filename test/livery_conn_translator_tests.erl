@@ -64,7 +64,8 @@ conn_translator_test_() ->
             fun connection_close_unblocks_infinity_body_read_and_livery_timeout/0,
             fun concurrent_multiplexed_uploads_with_one_stream_reset/0,
             fun admission_refusal_during_active_uploads/0,
-            fun draining_order_stays_bounded_under_steady_churn/0
+            fun draining_order_stays_bounded_under_steady_churn/0,
+            fun overload_skips_build_request_when_build_stream_provided/0
         ]}.
 
 stop_sup(Pid) ->
@@ -1063,6 +1064,64 @@ drain_probe_owner(Test, DataLeaks) ->
         _ ->
             drain_probe_owner(Test, DataLeaks)
     end.
+
+overload_skips_build_request_when_build_stream_provided() ->
+    Test = self(),
+    livery_req_sup:set_max_concurrent_requests(1),
+    Handler = fun(_Req) ->
+        Test ! {entered, self()},
+        receive
+            release -> livery_resp:text(200, <<"ok">>)
+        after 2000 -> livery_resp:text(500, <<"timeout">>)
+        end
+    end,
+    Built = atomics:new(1, []),
+    C = start_conn(Handler, #{
+        on_abandoned => fun(Sid) -> Test ! {abandoned, Sid} end,
+        build_stream => fun(Sid) -> {Test, override_stream, Sid} end,
+        build_request => fun(Sid, Method, Path, Headers) ->
+            atomics:add(Built, 1, 1),
+            Stream = {Test, override_stream, Sid},
+            Req = livery_req:new(#{
+                method => Method,
+                path => Path,
+                headers => Headers,
+                adapter => ?MODULE,
+                stream => Stream
+            }),
+            {Req, Stream, <<>>}
+        end
+    }),
+    wire(C, {request, 1, <<"GET">>, <<"/first">>, [], true}),
+    Worker =
+        receive
+            {entered, W} -> W
+        after 1000 -> error(first_never_entered)
+        end,
+    ?assertEqual(1, atomics:get(Built, 1)),
+    %% Refused while at capacity: both get 503 via build_stream without
+    %% invoking build_request; stream 5 (EndStream=false) is also abandoned.
+    wire(C, {request, 3, <<"GET">>, <<"/shed1">>, [], true}),
+    wire(C, {request, 5, <<"POST">>, <<"/shed2">>, [], false}),
+    receive
+        {sent_headers, override_stream, 3, 503, _, #{end_stream := true, retry := false}} -> ok
+    after 1000 -> error(no_503_for_3)
+    end,
+    receive
+        {sent_headers, override_stream, 5, 503, _, #{end_stream := true, retry := false}} -> ok
+    after 1000 -> error(no_503_for_5)
+    end,
+    receive
+        {abandoned, 5} -> ok
+    after 1000 -> error(no_abandoned_5)
+    end,
+    ?assertEqual(1, atomics:get(Built, 1)),
+    Worker ! release,
+    receive
+        {sent_data, override_stream, 1, <<"ok">>, #{end_stream := true}} -> ok
+    after 1000 -> error(no_ok_for_1)
+    end,
+    close_and_wait(C).
 
 recv_body(#{run_ref := RunRef}, StreamId) ->
     receive

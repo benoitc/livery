@@ -30,6 +30,8 @@ previous supervisor-count-based check.
 -export([
     start_link/0,
     start_request/1,
+    try_admit/0,
+    spawn_admitted/2,
     in_flight/0,
     set_max_concurrent_requests/1
 ]).
@@ -39,6 +41,10 @@ previous supervisor-count-based check.
     handle_cast/2,
     handle_info/2
 ]).
+
+-export_type([permit/0]).
+
+-opaque permit() :: {counters:counters_ref(), tuple()}.
 
 %% persistent_term holds `{CounterRef, Max, Shards}` for the admission
 %% hot path: the in-flight `counters' reference, the
@@ -67,19 +73,37 @@ the `max_concurrent_requests` cap, in which case return
 -spec start_request(livery_req_proc:args()) ->
     {ok, pid()} | {error, term()}.
 start_request(Args) ->
+    case try_admit() of
+        {ok, Permit} -> {ok, spawn_admitted(Permit, Args)};
+        {error, _} = Err -> Err
+    end.
+
+-doc """
+Check the concurrency cap without incrementing the counter yet.
+
+Allows a translator to reject an overloaded request before building
+`#livery_req{}` (avoiding per-request metadata lookups on shed traffic).
+Pass the returned permit to `spawn_admitted/2` once the request value is
+ready; discarding a permit if building raises leaves the counter intact.
+""".
+-spec try_admit() -> {ok, permit()} | {error, overload}.
+try_admit() ->
     {Ref, Max, Shards} = persistent_term:get(?ADMISSION_KEY),
     case counters:get(Ref, 1) >= Max of
-        true ->
-            {error, overload};
-        false ->
-            counters:add(Ref, 1, 1),
-            %% Pre-size the worker heap so a short request finishes without
-            %% triggering 2-3 birth GCs from the 233-word default.
-            Pid = proc_lib:spawn_opt(livery_req_proc, run, [Args], [{min_heap_size, 987}]),
-            Shard = element(shard_index(tuple_size(Shards)), Shards),
-            Shard ! {monitor, Pid},
-            {ok, Pid}
+        true -> {error, overload};
+        false -> {ok, {Ref, Shards}}
     end.
+
+-doc "Commit a `try_admit/0` permit by incrementing the count and spawning the worker.".
+-spec spawn_admitted(permit(), livery_req_proc:args()) -> pid().
+spawn_admitted({Ref, Shards}, Args) ->
+    counters:add(Ref, 1, 1),
+    %% Pre-size the worker heap so a short request finishes without
+    %% triggering 2-3 birth GCs from the 233-word default.
+    Pid = proc_lib:spawn_opt(livery_req_proc, run, [Args], [{min_heap_size, 987}]),
+    Shard = element(shard_index(tuple_size(Shards)), Shards),
+    Shard ! {monitor, Pid},
+    Pid.
 
 -doc "Number of requests currently in flight (0 if the app is down).".
 -spec in_flight() -> non_neg_integer().

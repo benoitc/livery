@@ -658,6 +658,7 @@ conn_translator_opts(H3Conn, QuicConn, ConnCtx) ->
         forward_other => maps:get(forward_other, ConnCtx),
         forward_request_end_stream => maps:get(forward_request_end_stream, ConnCtx),
         on_owner_down => fun() -> closed_guard(fun() -> quic_h3:close(H3Conn) end) end,
+        build_stream => fun(StreamId) -> {H3Conn, StreamId} end,
         build_request => fun(StreamId, Method, Path, Headers) ->
             build_conn_request(H3Conn, StreamId, Method, Path, Headers, ConnCtx)
         end,

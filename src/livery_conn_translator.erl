@@ -56,6 +56,10 @@ You do not call it directly.
     config := term(),
     credit_threshold := non_neg_integer(),
     build_request := build_request_fun(),
+    %% Optional lightweight stream-handle builder used when admission refuses
+    %% a request so overload shedding skips `build_request' (and per-request
+    %% metadata calls such as `quic_connection:peername/1').
+    build_stream => fun((term()) -> livery_adapter:stream()),
     credit => none | fun((term(), non_neg_integer()) -> term()),
     on_abandoned := none | fun((term()) -> term()),
     on_goaway => none | fun(() -> term()),
@@ -96,6 +100,7 @@ You do not call it directly.
     config :: term(),
     credit_threshold :: non_neg_integer(),
     build_request :: build_request_fun(),
+    build_stream :: undefined | fun((term()) -> livery_adapter:stream()),
     credit :: none | fun((term(), non_neg_integer()) -> term()),
     on_abandoned :: none | fun((term()) -> term()),
     on_goaway :: none | fun(() -> term()),
@@ -138,6 +143,7 @@ init_state(#{tag := Tag, conn := Conn} = Opts) ->
         config = maps:get(config, Opts),
         credit_threshold = maps:get(credit_threshold, Opts),
         build_request = maps:get(build_request, Opts),
+        build_stream = maps:get(build_stream, Opts, undefined),
         credit = maps:get(credit, Opts, none),
         on_abandoned = maps:get(on_abandoned, Opts),
         on_goaway = maps:get(on_goaway, Opts, none),
@@ -263,9 +269,26 @@ handle_wire(Other, C) ->
 %% Stream admission and teardown
 %%====================================================================
 
--spec start_stream(term(), binary(), binary(), [{binary(), binary()}], boolean(), state()) ->
-    state().
-start_stream(StreamId, Method, Path, Headers, EndStream, #c{build_request = BuildRequest} = C) ->
+start_stream(StreamId, Method, Path, Headers, EndStream, #c{build_stream = BuildStream} = C) when
+    is_function(BuildStream, 1)
+->
+    case livery_req_sup:try_admit() of
+        {ok, Permit} ->
+            {Args, Ref, BodyState} = prepare_request(StreamId, Method, Path, Headers, EndStream, C),
+            Worker = livery_req_sup:spawn_admitted(Permit, Args),
+            register_worker(StreamId, Worker, Ref, BodyState, C);
+        {error, _} ->
+            shed_stream(StreamId, BuildStream(StreamId), EndStream, C)
+    end;
+start_stream(StreamId, Method, Path, Headers, EndStream, C) ->
+    {#{stream := Stream} = Args, Ref, BodyState} =
+        prepare_request(StreamId, Method, Path, Headers, EndStream, C),
+    case livery_req_sup:start_request(Args) of
+        {ok, Worker} -> register_worker(StreamId, Worker, Ref, BodyState, C);
+        {error, _} -> shed_stream(StreamId, Stream, EndStream, C)
+    end.
+
+prepare_request(StreamId, Method, Path, Headers, EndStream, #c{build_request = BuildRequest} = C) ->
     {Req0, Stream, RawQuery} = BuildRequest(StreamId, Method, Path, Headers),
     Ref = make_ref(),
     {Reader, BodyState} = initial_body(EndStream, Ref),
@@ -277,13 +300,6 @@ start_stream(StreamId, Method, Path, Headers, EndStream, #c{build_request = Buil
         started_at = erlang:monotonic_time(),
         config = C#c.config
     },
-    admit_stream(StreamId, Stream, Ref, BodyState, EndStream, Req, C).
-
--spec admit_stream(
-    term(), livery_adapter:stream(), reference(), term(), boolean(), term(), state()
-) ->
-    state().
-admit_stream(StreamId, Stream, Ref, BodyState, EndStream, Req, C) ->
     Args = #{
         adapter => C#c.adapter,
         stream => Stream,
@@ -291,15 +307,13 @@ admit_stream(StreamId, Stream, Ref, BodyState, EndStream, Req, C) ->
         stack => C#c.stack,
         handler => C#c.handler
     },
-    case livery_req_sup:start_request(Args) of
-        {ok, Worker} ->
-            register_worker(StreamId, Worker, Ref, BodyState, C);
-        {error, _} ->
-            overloaded(C#c.adapter, Stream),
-            case EndStream of
-                true -> C;
-                false -> abandon_stream(StreamId, C)
-            end
+    {Args, Ref, BodyState}.
+
+shed_stream(StreamId, Stream, EndStream, C) ->
+    overloaded(C#c.adapter, Stream),
+    case EndStream of
+        true -> C;
+        false -> abandon_stream(StreamId, C)
     end.
 
 -spec register_worker(

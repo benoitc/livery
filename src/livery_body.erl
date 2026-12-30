@@ -12,16 +12,30 @@ notifications as messages to the per-request process:
 - `{livery_body, Ref, {reset, Reason}}`
 
 A reader is a small value held by the handler that knows the
-stream reference and tracks terminal state. `read/2` returns the
-next chunk, blocking on the mailbox up to a caller-supplied
-timeout. `read_all/1,2` drains the entire body.
+stream reference and tracks terminal state. When `END_STREAM` arrived
+with the request headers, the translator constructs an already-ended
+reader via `new_ended/1` so `read/2` returns `{done, Reader}` without
+touching the mailbox. When a non-empty chunk ends the body, the
+translator collapses it into `{data_eof, IoData}`, which returns that
+chunk and marks the reader ended in one message.
+
+`read/2` returns the next chunk, blocking on the mailbox up to a
+caller-supplied timeout. When the stream resets or the connection closes
+before the body finishes, the translator delivers `{reset, Reason}` (for
+connection closure, `{reset, {connection_closed, Reason}}`), unblocking
+`read/2` (including `infinity` timeouts) with
+`{error, {client_reset, Reason}, Reader1}` while preserving completed
+bodies and trailers. `read_all/1,2` drains the entire body.
 
 ## Backpressure
 
-A reader built with a source (the adapter's translator) gives credit
-back for every chunk `read/2` hands out, by sending
-`{livery_body_demand, Ref, Bytes}` to the source. The adapter turns it
-into its wire library's flow control, so a handler that reads slowly
+A reader built with a source (`livery_translator` inline on HTTP/1.1, or
+`livery_conn_translator` per connection on HTTP/2 and HTTP/3) gives
+credit back for every `{data, IoData}` chunk `read/2` hands out, by
+sending `{livery_body_demand, Ref, Bytes}` to the source. Terminal
+`{data_eof, IoData}` chunks do not send credit because the incoming side
+of the stream is already done. The translator batches credit and returns
+it to its wire library's flow control, so a handler that reads slowly
 holds the client back to one flow window instead of letting the body
 pile up in its mailbox. Nothing is needed in handler code. HTTP/1.1,
 HTTP/2 and HTTP/3 all do this.

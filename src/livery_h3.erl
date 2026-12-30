@@ -13,12 +13,21 @@ which:
 2. Builds a `#livery_req{}` and spawns one `livery_req_proc` worker for
    each inbound request (skipping body messages when `END_STREAM` arrived
    with `HEADERS`).
-3. Routes `{quic_h3, Conn, {data | trailers | stream_reset, StreamId, ...}}`
-   into `{livery_body, Ref, _}` messages for each active stream's worker,
-   enforces `max_body`, and batches `quic_h3:consume/3` flow-control
-   credit. Any non-HTTP connection events (such as WebTransport extension
-   streams and datagrams) are forwarded to a caller-supplied `owner` when
-   `connection_handler` returned one.
+3. Routes `{quic_h3, Conn, {data | trailers | stream_reset | stop_sending, ...}}`
+   to active workers (firing disconnect on `stop_sending` without ending
+   open request bodies, RFC 9114 section 4.1.1, and unblocking unfinished
+   body readers on connection closure), enforces `max_body`, and batches
+   `quic_h3:consume/3` flow-control credit. Refused admissions try `503`
+   once without retrying and cancel on `send_queue_full` so active
+   streams are not stalled.
+4. Preserves custom `connection_handler` ownership: if `connection_handler`
+   returns `#{owner => Pid}` without an explicit `handler`, Livery
+   forwards `{request, ...}` notifications (5-tuple unless the caller
+   requested `request_end_stream => true`) and non-HTTP extension events
+   (such as WebTransport streams and datagrams) in order, monitors `Pid`
+   to close the connection on exit, drops trailing HTTP body chunks for
+   closed streams, and releases streams immediately on takeover. An
+   explicit `handler` override is passed through unchanged.
 
 Response emission goes through `livery:emit/3` and lands on the
 adapter callbacks, which call into `quic_h3:respond/5` (for full

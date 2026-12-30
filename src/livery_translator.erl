@@ -1,38 +1,34 @@
 -module(livery_translator).
 -moduledoc """
-The per-request translator shared by the HTTP adapters.
+Single-request inbound translator for HTTP/1.1 and custom adapters.
 
-Every wire library (`h1`, `h2`, `quic_h3`) runs Livery's handler fun in
-a process of its own for each request, and sends that request's body,
-trailers and resets to it in the library's own message format. This
-module turns that process into the request's translator:
+On HTTP/1.1, `h1_server` calls `serve/2` inline inside the connection
+process (`handler_mode => inline`), so each admitted request spawns only
+its `livery_req_proc` worker. Multiplexed adapters (`livery_h2` and
+`livery_h3`) use the per-connection `livery_conn_translator` instead.
 
-- it starts the request worker (`livery_req_proc`), which runs the
-  middleware and the handler;
-- it turns the library's events into the `{livery_body, Ref, _}`
-  messages `livery_body` reads in the worker, so neither the body reader
-  nor the handler ever sees a protocol-specific message;
-- it enforces the listener's `max_body` before the bytes reach the
-  worker's mailbox;
-- it notices a disconnect (stream reset or connection gone) while the
-  worker is busy in user code, and tells it (`livery_disconnect`).
+This module sits between the wire library and the request worker:
 
-It runs until the worker exits. An adapter builds the request,
-registers the stream with its library if the library needs that, and
-calls `serve/2` with:
+- it admits the request through `livery_req_sup:start_request/1` and
+  starts one `livery_req_proc` worker (answering `503` without retrying
+  when admission is refused);
+- it turns wire events into `{livery_body, Ref, _}` messages for
+  `livery_body`, collapsing a final non-empty chunk into
+  `{data_eof, IoData}` and skipping body messages when the body is
+  already ended;
+- it enforces the listener's `max_body` before bytes reach the worker's
+  mailbox and batches receive flow-control credit (`credit` /
+  `credit_threshold`) as the worker reads;
+- it notifies the worker via `livery_disconnect` on stream resets,
+  `stop_sending` (leaving an open request body readable), and connection
+  closure (also sending `{reset, {connection_closed, Reason}}` when the
+  request body is still unfinished, while leaving finished or oversized
+  bodies intact).
 
-- `tag` and `key`: the first two elements of the library's
-  `{Tag, Key, Event}` messages for this request (`h1_stream` and the
-  stream id on H1; `h2` or `quic_h3` and the connection on H2 and H3);
-- `classify`: turns `Event` into `{data, Chunk, Fin}`,
-  `{trailers, Headers}`, `{reset, Reason}` or `ignore`;
-- `conn`: the connection process, watched for a disconnect;
-- `credit`: optional, called with the number of body bytes the handler
-  has just read (`livery_body:read/2` reports them), so the adapter can
-  return that credit to its wire library's flow control. Without it the
-  library's own window management applies;
-- `on_abandoned`: what to tell the client when the worker finishes while
-  the body is still coming (unread, or over `max_body`), or `none`.
+It runs until the worker exits. An adapter builds the request and calls
+`serve/2` with a `wire` map describing the library's event tuple (`tag`,
+`key`, optional `stream_id` or `classify`), `conn` pid, optional
+`credit` / `credit_threshold`, and `on_abandoned`.
 
 An adapter that hands the stream to another process (a WebSocket or
 WebTransport session) calls `release/1` first, so the translator lets

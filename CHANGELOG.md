@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- HTTP/3 overload shedding no longer stalls other active streams on the
+  same connection when the QUIC send queue is full: a refused request
+  attempts the `503` response once without waiting on retries and
+  cancels the stream if it cannot be queued.
+- HTTP/3 requests now read the current peer address after QUIC
+  connection migration or NAT rebinding (RFC 9000 section 9) instead of
+  returning the address recorded when the connection was accepted.
+- HTTP/3 listeners configured with a custom `connection_handler`
+  returning an `owner` pid once again receive request notifications in
+  their expected tuple shape along with connection and extension events
+  in order, close the connection if that owner exits, drop trailing body
+  chunks from closed HTTP streams instead of leaking them to the owner,
+  release taken-over streams immediately, and leave explicit `handler`
+  overrides unmodified.
+- HTTP/3 `STOP_SENDING` frames (RFC 9114 section 4.1.1) now trigger
+  `livery_disconnect` messages and `livery_req:on_disconnect/2`
+  callbacks without terminating an open request body.
+- Workers blocked in `livery_body:read/2` (including with an `infinity`
+  timeout) now return `{error, {client_reset, {connection_closed,
+  Reason}}, Reader}` when the connection closes before the request body
+  finishes, across HTTP/1.1, HTTP/2, and HTTP/3, while preserving
+  completed bodies, trailers, oversized-body errors, and once-only
+  disconnect notifications.
+
 ## [0.19.0] - 2026-12-30
 
 A performance and wire-library release: Livery moves to `h2` 0.22.0,

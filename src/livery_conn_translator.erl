@@ -8,14 +8,24 @@ registering a per-stream handler for every request, one loop per
 connection tracks all active streams in a map and:
 
 - spawns one `livery_req_proc` worker per inbound request (answering
-  `503` when `livery_req_sup` refuses admission);
+  `503` with `retry => false` when `livery_req_sup` refuses admission
+  so overload shedding never blocks admitted streams);
 - translates `{Tag, Conn, {data | trailers | stream_reset, StreamId, ...}}`
-  events into `{livery_body, Ref, _}` messages for each stream's worker;
-- enforces `max_body` per stream before bytes reach the worker mailbox;
-- batches receive flow-control credit per stream up to `credit_threshold`;
-- notifies affected workers via `livery_disconnect` on per-stream resets
-  or when the connection closes, and tells the peer to stop sending when
-  a worker exits while its request body is still arriving.
+  events into `{livery_body, Ref, _}` messages (collapsing final chunks
+  into `{data_eof, IoData}` and skipping body messages when `END_STREAM`
+  arrived with headers);
+- enforces `max_body` per stream before bytes reach the worker mailbox
+  and batches receive flow-control credit per stream up to
+  `credit_threshold`;
+- notifies affected workers via `livery_disconnect` on stream resets,
+  HTTP/3 `stop_sending` (leaving open request bodies readable), and
+  connection closure (delivering `{reset, {connection_closed, Reason}}`
+  to unblock unfinished body readers), and tells the peer to stop
+  sending when a worker exits while its body is still arriving;
+- when `forward_other` is set (custom HTTP/3 connection owners and
+  WebTransport), forwards request notifications and non-HTTP events in
+  order, drops trailing chunks from closed HTTP streams, releases taken-over
+  streams immediately, and invokes `on_owner_down` if that owner exits.
 
 You do not call it directly.
 """.

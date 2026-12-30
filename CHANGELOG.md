@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Long-lived HTTP/3 connections using a custom `connection_handler`
+  owner (including WebTransport) no longer accumulate finished stream
+  IDs in the connection translator's draining queue during steady-state
+  stream abandonment; the queue now resets immediately when empty and
+  compacts at `2 * 256` entries.
+
+### Changed
+
+- HTTP/2 responses that end on headers (`204`, `304`, `HEAD`, empty
+  bodies, and `503` overload refusals) now coalesce through
+  `h2:respond/5` in a single batched call instead of `send_response/4`
+  followed by an empty `send_data/4`.
+- HTTP/2 and HTTP/3 connections now check `livery_req_sup` admission
+  before constructing `#livery_req{}` (and reading per-request metadata
+  such as `quic_connection:peername/1`), avoiding wasted work on
+  overload-refused streams.
+
 ## [0.19.1] - 2026-12-30
 
 A bug-fix release addressing regressions introduced with 0.19.0's shared

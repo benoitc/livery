@@ -164,8 +164,16 @@ stop(Name) when is_atom(Name) ->
     livery_adapter:send_opts()
 ) ->
     livery_adapter:send_result().
-send_headers({Conn, StreamId} = Stream, Status, Headers, Opts) ->
-    EndStream = maps:get(end_stream, Opts, false),
+send_headers(Stream, Status, Headers, Opts) ->
+    send_headers(
+        Stream, Status, Headers, maps:get(end_stream, Opts, false), maps:get(retry, Opts, true)
+    ).
+
+send_headers(Stream, Status, Headers, true, false) ->
+    respond_once(Stream, Status, Headers, <<>>, false);
+send_headers({Conn, StreamId}, Status, Headers, false, false) ->
+    closed_guard(fun() -> quic_h3:send_response(Conn, StreamId, Status, Headers) end);
+send_headers({Conn, StreamId} = Stream, Status, Headers, EndStream, true) ->
     with_retry(Stream, fun(Send) ->
         case Send(fun() -> quic_h3:send_response(Conn, StreamId, Status, Headers) end) of
             ok when EndStream -> Send(fun() -> quic_h3:send_data(Conn, StreamId, <<>>, true) end);
@@ -176,9 +184,10 @@ send_headers({Conn, StreamId} = Stream, Status, Headers, Opts) ->
 -spec send_data(stream(), iodata(), livery_adapter:send_opts()) ->
     livery_adapter:send_result().
 send_data({Conn, StreamId} = Stream, IoData, Opts) ->
-    EndStream = maps:get(end_stream, Opts, false),
     Bin = to_bin(IoData),
-    with_retry(Stream, fun(Send) -> send_pieces(Conn, StreamId, Bin, EndStream, Send) end).
+    with_retry(Stream, fun(Send) ->
+        send_pieces(Conn, StreamId, Bin, maps:get(end_stream, Opts, false), Send)
+    end).
 
 %% Coalesced full response: HEADERS + DATA in one quic_h3 call when the
 %% body fits in a single send piece (`?SEND_PIECE'). Larger bodies use
@@ -192,28 +201,34 @@ send_data({Conn, StreamId} = Stream, IoData, Opts) ->
     livery_adapter:send_opts()
 ) ->
     livery_adapter:send_result().
-send_full(Stream, Status, Headers, IoData, _Opts) ->
-    Bin = to_bin(IoData),
-    send_full_bin(Stream, Status, Headers, Bin).
+send_full(Stream, Status, Headers, IoData, Opts) ->
+    send_full_bin(Stream, Status, Headers, to_bin(IoData), maps:get(retry, Opts, true)).
 
--spec send_full_bin(stream(), 100..599, [{binary(), binary()}], binary()) ->
-    livery_adapter:send_result().
-send_full_bin({Conn, StreamId} = Stream, Status, Headers, Bin) when byte_size(Bin) =< ?SEND_PIECE ->
-    case closed_guard(fun() -> quic_h3:respond(Conn, StreamId, Status, Headers, Bin) end) of
-        {error, send_queue_full} ->
-            with_retry(Stream, fun(Send) ->
-                retry_respond(Conn, StreamId, Status, Headers, Bin, Send)
-            end);
-        Other ->
-            Other
-    end;
-send_full_bin({Conn, StreamId} = Stream, Status, Headers, Bin) ->
+send_full_bin(Stream, Status, Headers, Bin, Retry) when byte_size(Bin) =< ?SEND_PIECE ->
+    respond_once(Stream, Status, Headers, Bin, Retry);
+send_full_bin({Conn, StreamId} = Stream, Status, Headers, Bin, _Retry) ->
     with_retry(Stream, fun(Send) ->
         case Send(fun() -> quic_h3:send_response(Conn, StreamId, Status, Headers) end) of
             ok -> send_pieces(Conn, StreamId, Bin, true, Send);
             Other -> Other
         end
     end).
+
+%% Single coalesced `quic_h3:respond/5' attempt. When `Retry = false'
+%% (overload shedding inside the shared connection translator), reset on
+%% `send_queue_full' instead of sleeping so admitted streams never stall.
+respond_once({Conn, StreamId} = Stream, Status, Headers, Bin, Retry) ->
+    case closed_guard(fun() -> quic_h3:respond(Conn, StreamId, Status, Headers, Bin) end) of
+        {error, send_queue_full} when Retry ->
+            with_retry(Stream, fun(Send) ->
+                retry_respond(Conn, StreamId, Status, Headers, Bin, Send)
+            end);
+        {error, send_queue_full} = Error ->
+            ok = reset(Stream, send_queue_full),
+            Error;
+        Other ->
+            Other
+    end.
 
 %% `quic_h3:respond/5' buffers HEADERS before calling `quic:send_data/4'.
 %% When that write hits `send_queue_full', headers are already pending on
@@ -501,26 +516,28 @@ build_h3_opts(Opts, Stack, Handler) ->
         request_end_stream => true,
         connection_handler => make_connection_handler(BaseCtx, UserConnHandler)
     },
-    copy_keys(
-        [
-            settings,
-            stream_type_handler,
-            h3_datagram_enabled,
-            cacerts,
-            %% WebTransport draft-17 needs the client's SETTINGS before the
-            %% request is accepted (they pick the draft), the final size of
-            %% reset streams for its flow control, and to hear when a stream
-            %% refused at the peer's limit can be opened again.
-            defer_requests_until_settings,
-            stream_reset_final_size,
-            notify_streams_available,
-            %% Number of UDP listener processes. >1 enables SO_REUSEPORT
-            %% so the kernel spreads packets across readers, letting H3
-            %% use more than one core for transport.
-            pool_size
-        ],
-        Opts,
-        Base
+    maps:merge(
+        Base,
+        maps:with(
+            [
+                settings,
+                stream_type_handler,
+                h3_datagram_enabled,
+                cacerts,
+                %% WebTransport draft-17 needs the client's SETTINGS before the
+                %% request is accepted (they pick the draft), the final size of
+                %% reset streams for its flow control, and to hear when a stream
+                %% refused at the peer's limit can be opened again.
+                defer_requests_until_settings,
+                stream_reset_final_size,
+                notify_streams_available,
+                %% Number of UDP listener processes. >1 enables SO_REUSEPORT
+                %% so the kernel spreads packets across readers, letting H3
+                %% use more than one core for transport.
+                pool_size
+            ],
+            Opts
+        )
     ).
 
 %% True when the listener asks the peer for a TLS client certificate.
@@ -562,15 +579,6 @@ quic_opts(Opts) ->
     case maps:find(sni_callback, Opts) of
         {ok, Fun} -> QuicOpts2#{sni_callback => Fun};
         error -> QuicOpts2
-    end.
-
--spec copy_keys([atom()], map(), map()) -> map().
-copy_keys([], _Src, Dst) ->
-    Dst;
-copy_keys([K | Rest], Src, Dst) ->
-    case maps:find(K, Src) of
-        {ok, V} -> copy_keys(Rest, Src, maps:put(K, V, Dst));
-        error -> copy_keys(Rest, Src, Dst)
     end.
 
 %% Cache `QuicConn' and the peer address once per accepted QUIC connection
@@ -624,23 +632,15 @@ spawn_conn_owner(QuicConn, ConnCtx) ->
 -spec conn_translator_opts(pid(), pid(), map()) -> livery_conn_translator:opts().
 conn_translator_opts(H3Conn, QuicConn, ConnCtx) ->
     #{
-        stack := Stack,
-        handler := Handler,
-        max_body := MaxBody,
-        config := Config,
-        credit_threshold := CreditThreshold,
-        forward_other := ForwardOther
-    } = ConnCtx,
-    #{
         tag => quic_h3,
         conn => H3Conn,
         adapter => ?MODULE,
-        stack => Stack,
-        handler => Handler,
-        max_body => MaxBody,
-        config => Config,
-        credit_threshold => CreditThreshold,
-        forward_other => ForwardOther,
+        stack => maps:get(stack, ConnCtx),
+        handler => maps:get(handler, ConnCtx),
+        max_body => maps:get(max_body, ConnCtx),
+        config => maps:get(config, ConnCtx),
+        credit_threshold => maps:get(credit_threshold, ConnCtx),
+        forward_other => maps:get(forward_other, ConnCtx),
         build_request => fun(StreamId, Method, Path, Headers) ->
             build_conn_request(H3Conn, StreamId, Method, Path, Headers, ConnCtx)
         end,
@@ -653,7 +653,7 @@ conn_translator_opts(H3Conn, QuicConn, ConnCtx) ->
         %% The response is out; STOP_SENDING tells the client to stop
         %% sending the rest (RFC 9114 Section 4.1.1).
         on_abandoned => fun(StreamId) ->
-            quic:stop_sending(QuicConn, StreamId, ?H3_NO_ERROR)
+            closed_guard(fun() -> quic:stop_sending(QuicConn, StreamId, ?H3_NO_ERROR) end)
         end
     }.
 

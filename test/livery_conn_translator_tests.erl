@@ -56,6 +56,7 @@ conn_translator_test_() ->
             fun disconnect_fans_out_on_connection_close_and_stream_reset/0,
             fun goaway_callback_and_trailers/0,
             fun overload_answers_503_and_stops_client/0,
+            fun h3_overload_send_queue_full_does_not_block_admitted_post/0,
             fun await_and_run_preserves_first_event_and_exits_on_guard_down/0,
             fun forward_other_delivers_non_http_and_unmatched_events/0
         ]}.
@@ -341,6 +342,101 @@ overload_answers_503_and_stops_client() ->
         end
     ),
     close_and_wait(C).
+
+h3_overload_send_queue_full_does_not_block_admitted_post() ->
+    Test = self(),
+    livery_req_sup:set_max_concurrent_requests(1),
+    FakeConn = spawn_link(fun() -> fake_h3_conn_loop(Test) end),
+    Handler = fun(Req) ->
+        Test ! {admitted, livery_req:path(Req)},
+        {stream, Reader} = livery_req:body(Req),
+        {ok, Body, _} = livery_body:read_all(Reader, 2000),
+        livery_resp:text(200, Body)
+    end,
+    BuildReq = fun(StreamId, Method, Path, Headers) ->
+        Stream = {FakeConn, StreamId},
+        Req = #livery_req{
+            protocol = h3,
+            method = Method,
+            scheme = <<"https">>,
+            authority = <<"example.test">>,
+            path = Path,
+            headers = Headers,
+            adapter = livery_h3,
+            stream = Stream,
+            engine_pid = FakeConn
+        },
+        {Req, Stream, <<>>}
+    end,
+    Opts = #{
+        tag => quic_h3,
+        conn => FakeConn,
+        adapter => livery_h3,
+        stack => [],
+        handler => Handler,
+        max_body => infinity,
+        config => undefined,
+        credit_threshold => 0,
+        build_request => BuildReq,
+        credit => none,
+        on_abandoned => fun(StreamId) -> Test ! {abandoned, StreamId} end,
+        on_goaway => none
+    },
+    {Pid, MRef} = spawn_monitor(fun() -> livery_conn_translator:run(Opts) end),
+    Pid ! {quic_h3, FakeConn, {request, 0, <<"POST">>, <<"/upload">>, [], false}},
+    receive
+        {admitted, <<"/upload">>} -> ok
+    after 1000 -> error(admitted_post_did_not_start)
+    end,
+    %% Stream 4 is refused by admission and encounters send_queue_full on its
+    %% 503 response. The translator must not sleep in livery_send_retry while
+    %% stream 0 is waiting for its body chunks.
+    Pid ! {quic_h3, FakeConn, {request, 4, <<"POST">>, <<"/overload">>, [], false}},
+    receive
+        {overload_attempted, 4} -> ok
+    after 1000 -> error(overload_was_not_attempted)
+    end,
+    Pid ! {quic_h3, FakeConn, {data, 0, <<"admitted-body">>, true}},
+    receive
+        {h3_responded, 0, 200, <<"admitted-body">>} -> ok
+    after 500 ->
+        exit(Pid, kill),
+        error(admitted_post_blocked_by_h3_overload_retry)
+    end,
+    receive
+        {h3_cancelled, 4} -> ok
+    after 1000 -> error(overloaded_stream_not_cancelled)
+    end,
+    receive
+        {abandoned, 4} -> ok
+    after 1000 -> error(overloaded_stream_not_abandoned)
+    end,
+    FakeConn ! stop,
+    receive
+        {'DOWN', MRef, process, Pid, normal} -> ok
+    after 2000 -> error(conn_translator_did_not_exit)
+    end.
+
+fake_h3_conn_loop(Test) ->
+    receive
+        {'$gen_call', From, {respond, 4, 503, _Hs, _Body}} ->
+            Test ! {overload_attempted, 4},
+            gen_statem:reply(From, {error, send_queue_full}),
+            fake_h3_conn_loop(Test);
+        {'$gen_call', From, {send_response, 4, 503, _Hs}} ->
+            Test ! {overload_attempted, 4},
+            gen_statem:reply(From, {error, send_queue_full}),
+            fake_h3_conn_loop(Test);
+        {'$gen_call', From, {respond, 0, Status, _Hs, Body}} ->
+            Test ! {h3_responded, 0, Status, Body},
+            gen_statem:reply(From, ok),
+            fake_h3_conn_loop(Test);
+        {'$gen_cast', {cancel_stream, Sid, _Code}} ->
+            Test ! {h3_cancelled, Sid},
+            fake_h3_conn_loop(Test);
+        stop ->
+            ok
+    end.
 
 await_and_run_preserves_first_event_and_exits_on_guard_down() ->
     Test = self(),

@@ -75,6 +75,11 @@ here.
 -type send_opts() :: #{
     end_stream => boolean(),
     flush => boolean(),
+    %% Whether an adapter should wait and retry on temporary transport
+    %% backpressure (such as HTTP/3 `send_queue_full'). Defaults to `true';
+    %% `false' asks for a single non-blocking attempt (used for overload
+    %% shedding so one refused stream cannot stall a multiplexed connection).
+    retry => boolean(),
     %% Per-response early-response inbound-drain budget. Honored by the
     %% HTTP/1.1 adapter on the stream-terminating call; ignored by
     %% adapters that read only `end_stream'.

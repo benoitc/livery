@@ -450,6 +450,7 @@ serve_connection(Conn, ConnInfo, Ctx) ->
         max_body => MaxBody,
         config => Config,
         credit_threshold => CreditThreshold,
+        build_stream => fun(StreamId) -> {Conn, StreamId, Alpn} end,
         build_request => fun(StreamId, Method, Path, Headers) ->
             build_conn_request(Conn, StreamId, Method, Path, Headers, Alpn, Peer, Tls)
         end,

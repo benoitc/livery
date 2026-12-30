@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-30
+
+A bug-fix release addressing regressions introduced with 0.19.0's shared
+per-connection translator alongside two pre-existing stream-cancellation
+and connection-closure fixes. Public APIs and performance architecture
+are unchanged.
+
 ### Fixed
 
 - HTTP/3 overload shedding no longer stalls other active streams on the

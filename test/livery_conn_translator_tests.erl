@@ -55,7 +55,8 @@ conn_translator_test_() ->
             fun abandoned_runs_unless_released/0,
             fun disconnect_fans_out_on_connection_close_and_stream_reset/0,
             fun goaway_callback_and_trailers/0,
-            fun overload_answers_503_and_stops_client/0
+            fun overload_answers_503_and_stops_client/0,
+            fun await_and_run_preserves_first_event_and_exits_on_guard_down/0
         ]}.
 
 stop_sup(Pid) ->
@@ -339,6 +340,79 @@ overload_answers_503_and_stops_client() ->
         end
     ),
     close_and_wait(C).
+
+await_and_run_preserves_first_event_and_exits_on_guard_down() ->
+    Test = self(),
+    RunRef = make_ref(),
+    Guard = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    {Owner1, MRef1} = spawn_monitor(fun() ->
+        livery_conn_translator:await_and_run(?TAG, Guard, fun(_Conn) -> error(should_not_run) end)
+    end),
+    Guard ! stop,
+    receive
+        {'DOWN', MRef1, process, Owner1, normal} -> ok
+    after 1000 -> error(owner_did_not_exit_on_guard_down)
+    end,
+
+    Guard2 = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    Conn = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    Handler = fun(Req) -> livery_resp:text(200, livery_req:path(Req)) end,
+    BuildOpts = fun(H3Conn) ->
+        #{
+            tag => ?TAG,
+            conn => H3Conn,
+            adapter => ?MODULE,
+            stack => [],
+            handler => Handler,
+            max_body => infinity,
+            config => undefined,
+            credit_threshold => 0,
+            build_request => fun(StreamId, Method, Path, Headers) ->
+                Stream = {Test, RunRef, StreamId},
+                Req = #livery_req{
+                    protocol = h3,
+                    method = Method,
+                    scheme = <<"https">>,
+                    authority = <<"example.test">>,
+                    path = Path,
+                    headers = Headers,
+                    adapter = ?MODULE,
+                    stream = Stream,
+                    engine_pid = H3Conn
+                },
+                {Req, Stream, <<>>}
+            end,
+            credit => none,
+            on_abandoned => none,
+            on_goaway => none
+        }
+    end,
+    {Owner2, MRef2} = spawn_monitor(fun() ->
+        livery_conn_translator:await_and_run(?TAG, Guard2, BuildOpts)
+    end),
+    %% First message is already a request (e.g. 0-RTT) followed by a second.
+    Owner2 ! {?TAG, Conn, {request, 0, <<"GET">>, <<"/first">>, [], true}},
+    Owner2 ! {?TAG, Conn, {request, 4, <<"GET">>, <<"/second">>, [], true}},
+    ?assertEqual(<<"/first">>, recv_body(#{run_ref => RunRef}, 0)),
+    ?assertEqual(<<"/second">>, recv_body(#{run_ref => RunRef}, 4)),
+    Conn ! stop,
+    Guard2 ! stop,
+    receive
+        {'DOWN', MRef2, process, Owner2, normal} -> ok
+    after 1000 -> error(owner2_did_not_exit)
+    end.
 
 recv_body(#{run_ref := RunRef}, StreamId) ->
     receive

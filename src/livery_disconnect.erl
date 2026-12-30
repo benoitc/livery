@@ -2,12 +2,14 @@
 -moduledoc """
 Internal helper for delivering a client-disconnect signal.
 
-Called by the per-stream translator in each adapter when the client
-resets the stream or closes the connection. It signals the request
-worker two ways: a `{livery_disconnect, Ref, Reason}` message (for a
-handler waiting in a `receive` loop) and a spawned run of each
-registered cancel callback (for a handler blocked in a NIF that would
-not see a mailbox message until it returns).
+Called by `livery_translator` (inline on HTTP/1.1) and
+`livery_conn_translator` (one loop per connection on HTTP/2 and HTTP/3)
+when the client resets the stream, sends HTTP/3 `STOP_SENDING`, or
+closes the connection. It signals the request worker two ways: a
+`{livery_disconnect, Ref, Reason}` message (for a handler waiting in a
+`receive` loop) and a spawned run of each registered cancel callback
+(for a handler blocked in a NIF that would not see a mailbox message
+until it returns).
 
 Callbacks are always run in a fresh process via `spawn/1`, so a slow
 or crashing callback cannot block the translator or delay the worker's

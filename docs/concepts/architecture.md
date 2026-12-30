@@ -79,17 +79,27 @@ question: how do I make this library send headers?
 
 ## Per-request process
 
-Every inbound request runs your middleware and handler in a short-lived
-`livery_req_proc` worker started through
-`livery_req_sup:start_request/1`, paired with `livery_translator`, which
-turns the wire library's body events into messages for the worker until
-it exits. On HTTP/1.1, which serves one request at a time per
-connection, the connection loop itself acts as the translator so only
-the worker is spawned; on HTTP/2 and HTTP/3 the wire library runs the
-translator per stream. The worker:
+Every admitted inbound request runs your middleware and handler in a
+short-lived `livery_req_proc` worker started through
+`livery_req_sup:start_request/1` (one worker process per request on
+every protocol). A translator sits between the wire library and the
+worker, turning the wire library's body, trailer, and reset events into
+messages for the worker until it exits:
+
+- On HTTP/1.1, which serves one request at a time per connection,
+  `h1_server` runs `livery_translator:serve/2` inline inside the
+  connection loop (`handler_mode => inline`), so only the worker is
+  spawned.
+- On HTTP/2 and HTTP/3, a single per-connection `livery_conn_translator`
+  loop owns all active streams on that connection (`h2`'s
+  `connection_handler` and `quic_h3` with `handler => none`), spawning
+  one `livery_req_proc` worker per admitted request.
+
+The worker:
 
 1. Owns the body reference and receives `{livery_body, Ref, _}`
-   messages from the adapter.
+   messages from the translator (or starts with an already-ended reader
+   when `END_STREAM` arrived with the headers).
 2. Runs the middleware stack and handler via `livery:dispatch/3`.
 3. Passes the response to `livery:emit/3`, which sends it through
    the adapter's `send_*` callbacks according to its body type.
@@ -134,15 +144,22 @@ listener and a crash becomes a `500` without touching anything else.
 HTTP/1.1) and `livery_conn_translator` (one multiplexed loop per
 connection on HTTP/2 and HTTP/3) sit between the wire library and the
 worker. They turn the library's events into the `{livery_body, Ref, _}`
-messages the body reader understands, so neither your handler nor
-`livery_body` ever sees a protocol-specific message (rule 3). They
-enforce `max_body` before the bytes reach the worker's mailbox, give
-flow-control credit back to the library as the handler reads (rule 4),
-and notice a disconnect while the handler is busy in your code. Keeping
-all of that out of the worker also means a handler free to `receive`
-cannot swallow a wire message by accident. Sharing this translation layer
-across the three adapters keeps body limits and disconnects consistent
-everywhere.
+messages the body reader understands (collapsing a final non-empty chunk
+into `{data_eof, IoData}` and skipping body messages when `END_STREAM`
+arrived with headers), so neither your handler nor `livery_body` ever
+sees a protocol-specific message (rule 3). They enforce `max_body`
+before the bytes reach the worker's mailbox, batch flow-control credit
+back to the library as the handler reads (rule 4), unblock unfinished
+body readers when the connection closes, and notice stream resets and
+HTTP/3 `STOP_SENDING` while the handler is busy in your code. On HTTP/3,
+when a caller passes a custom `connection_handler` returning an `owner`
+pid, the connection translator forwards request notifications and
+non-HTTP extension events (such as WebTransport streams and datagrams)
+to that owner in order and closes the connection if the owner exits.
+Keeping all of that out of the worker also means a handler free to
+`receive` cannot swallow a wire message by accident. Sharing this
+translation layer across the three adapters keeps body limits and
+disconnects consistent everywhere.
 
 **An admission counter, not a supervisor.** `livery_req_sup` owns the
 lock-free counter of requests in flight and a pool of per-scheduler

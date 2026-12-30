@@ -44,13 +44,18 @@ client                  adapter                 worker              handler
    handle.
 2. The adapter builds an initial request value and the translator calls
    `livery_req_sup:start_request/1` with the adapter, stream, request,
-   middleware stack, and handler. The translator then passes body chunks
-   on to the worker until the worker exits.
+   middleware stack, and handler. When admission is refused, the
+   translator answers `503` without waiting on retries (on HTTP/3 it
+   attempts the response once and cancels the stream if the send queue
+   is full, so admitted streams on the same connection keep running).
 3. `start_request/1` admits the request against the concurrency cap and,
-   if there is room, spawns a `livery_req_proc` worker directly with
-   `proc_lib:spawn_opt` (not a supervised child; see the note below). The
-   worker receives the body, chunk by chunk, as `{livery_body, Ref, _}`
-   messages.
+   if there is room, spawns one `livery_req_proc` worker directly with
+   `proc_lib:spawn_opt` (not a supervised child; see the note below). If
+   `END_STREAM` already arrived with the headers, the worker starts with
+   an already-ended reader and no body messages are sent; otherwise the
+   translator delivers chunks as `{livery_body, Ref, _}` messages (using
+   `{data_eof, IoData}` when a non-empty chunk ends the body) and
+   returns batched flow-control credit as the worker reads.
 4. The worker runs `livery:dispatch/3`: the middleware stack, then the
    handler.
 5. The handler returns a `#livery_resp{}` value.
@@ -98,16 +103,33 @@ in the previous page a plain recursive function. The listener keeps
 accepting new connections the whole time; it handed your request to its
 own worker and moved on.
 
-## Cancellation
+## Cancellation and connection closure
 
-When the client resets the stream or drops the connection, the wire
-library tells the adapter, and the translator notifies the worker. Two
-things happen: the worker is sent a
-`{livery_disconnect, Ref, Reason}` message (match it with
-`livery_req:disconnect_tag/0`) so a handler parked in a `receive` wakes
-up, and any callbacks registered with `livery_req:on_disconnect/2` run. A
-handler that is mid-`send_data` instead sees `{error, closed}` from the
-next write. Either one tells you to stop and clean up.
+When the client cancels a stream or drops the connection, the wire
+library tells the adapter and the translator notifies the worker. Two
+signals cover handlers in any state: a `{livery_disconnect, Ref, Reason}`
+message (match it with `livery_req:disconnect_tag/0`) wakes a handler
+parked in a `receive`, and any callbacks registered with
+`livery_req:on_disconnect/2` are spawned once. A handler mid-`send_data`
+also sees `{error, closed}` from the next write.
+
+The three failure events behave consistently across protocols:
+
+- **Stream reset:** delivers `{livery_body, Ref, {reset, Reason}}` so an
+  active `livery_body:read/2` returns `{error, {client_reset, Reason}, _}`,
+  and fires disconnect notifications once.
+- **HTTP/3 `STOP_SENDING` (RFC 9114 section 4.1.1):** cancels only the
+  response direction. The translator fires `{livery_disconnect, Ref,
+  {stop_sending, ErrorCode}}` and `on_disconnect` callbacks once, while
+  leaving an open request body readable until the client finishes or
+  resets it.
+- **Connection closure:** when the connection closes before a request
+  body has finished, the translator delivers `{livery_body, Ref,
+  {reset, {connection_closed, Reason}}}` so even a worker blocked in
+  `livery_body:read(Reader, infinity)` unblocks promptly with
+  `{error, {client_reset, {connection_closed, Reason}}, _}`, while
+  firing disconnect notifications once. Already-completed bodies,
+  trailers, and oversized-body errors stay intact.
 
 ## Graceful shutdown
 

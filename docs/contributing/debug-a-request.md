@@ -11,7 +11,7 @@ a response that differs by protocol, a stream that ends early.
 |---|---|---|
 | The listener and wire library | `h1`, `h2`, `quic_h3` | the library's own logs; for HTTP/3, quic's qlog traces |
 | The adapter | `livery_h1`, `livery_h2`, `livery_h3` | the `#livery_req{}` it builds, and `peer_info/1` |
-| The translator | `livery_translator` | body events, `max_body`, the disconnect notice |
+| The translator | `livery_translator` (H1), `livery_conn_translator` (H2/H3) | body events, `max_body`, flow-control credit, disconnects and closure |
 | The worker | `livery_req_proc` | `livery_handler_crash` at error level, `livery_response_abandoned` and `livery_request_peer_closed` at debug level |
 | Middleware and handler | your stack | `livery_access_log`, `livery_request_id`, `livery_instrument_trace` |
 | Writing the response | `livery:emit/3`, then the adapter's `send_*` | what the client receives |

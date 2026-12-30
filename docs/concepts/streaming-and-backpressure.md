@@ -126,8 +126,13 @@ A large upload arrives the same way, as messages on the worker's mailbox:
 ```
 
 You rarely match those yourself. The request carries a reader, and
-`livery_body` reads them for you. To buffer the whole body (with a size
-cap), use `read_all`:
+`livery_body` reads them for you. When `END_STREAM` arrived with the
+request headers, the reader starts already ended (`livery_body:read/2`
+returns `{done, Reader}` without touching the mailbox). When a non-empty
+chunk also ends the body, the translator sends `{data_eof, IoData}` in a
+single message so `read/2` returns that chunk and marks the reader done
+without waiting for a separate `eof` message. To buffer the whole body
+(with a size cap), use `read_all`:
 
 ```erlang
 upload(Req) ->
@@ -167,17 +172,24 @@ buffer forever:
 - **H3**: `Emit` waits while the connection's send queue is full, the
   way an H1 write blocks. If the queue has not drained after 30 seconds
   the stream is reset and `Emit` returns `{error, send_timeout}`.
+  Admission-overload `503` responses are the exception: they try once
+  without waiting and cancel the refused stream if the send queue is
+  full, so other admitted streams on the same connection are not
+  stalled.
 
 So for a producer the rule is: call `Emit` and act on its result. `ok`
 means proceed, `{error, send_buffer_full}` means wait a moment and
 retry the same chunk, `{error, closed}` or `{error, send_timeout}`
 means give up.
 
-**Inbound.** You do nothing: as `livery_body:read/2` hands you chunks,
-`livery_translator` (HTTP/1.1) and `livery_conn_translator` (HTTP/2 and
-HTTP/3) batch the flow-control credit (up to half the stream window)
-and return it to the wire library, which lets the client send that many
-more bytes without a round-trip per small read. The
+**Inbound.** You do nothing: as `livery_body:read/2` hands you each
+`{data, IoData}` chunk, it reports the byte count back to the translator
+(`livery_translator` inline on HTTP/1.1, `livery_conn_translator` per
+connection on HTTP/2 and HTTP/3). The translator batches that
+flow-control credit (up to half the stream window) and returns it to the
+wire library, letting the client send that many more bytes without a
+round-trip per small read. Terminal `{data_eof, IoData}` chunks do not
+send credit because the stream's incoming side is already closed. The
 client can send one flow window ahead of what your handler has read
 (64 KiB on HTTP/1.1 and per stream on HTTP/2 by default, with a 1 MiB
 HTTP/2 connection window shared across concurrent streams, and 512 KiB
@@ -192,9 +204,16 @@ drains it, then closes).
 
 ## Failure modes
 
-- **Client disconnects mid-stream.** You find out one of two ways: `Emit` returns
-  `{error, closed}`, or a `{livery_disconnect, _, _}` message arrives.
-  Stop and release upstream resources. The worker then exits.
+- **Client disconnects mid-stream.** You find out from `Emit` returning
+  `{error, closed}`, from a `{livery_disconnect, _, _}` message (or
+  `livery_req:on_disconnect/2` callback), or from `livery_body:read/2`
+  returning `{error, {client_reset, Reason}, _}` when the stream resets
+  or the connection closes while a request body is still open (including
+  when `read/2` was called with an `infinity` timeout). On HTTP/3, a
+  `STOP_SENDING` frame (RFC 9114 section 4.1.1) fires disconnect
+  notifications for the response while leaving an open request body
+  readable until it ends or resets. Stop and release upstream resources;
+  the worker then exits.
 - **The producer crashes.** Headers are usually already on the wire, so
   the crash cannot become a `500`; the stream resets instead. Do cleanup
   inside the loop (on the error and disconnect branches) rather than

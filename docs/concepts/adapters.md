@@ -110,12 +110,15 @@ out through `livery:emit/3`, which calls your `send_headers/4`,
 inbound wire events into the body protocol, and implement the `send_*`
 callbacks for the outbound side.
 
-Livery's own HTTP adapters share the inbound half in `livery_translator`.
-Each runs in the process its wire library starts for the request, builds
-the request value, registers the stream if the library needs that, and
-hands over with a `classify` fun that recognises the library's body,
-trailer and reset events. The translator starts the worker, enforces
-`max_body`, and reports disconnects, the same way on every protocol.
+Livery's own HTTP adapters share the inbound translation layer across
+two modules with the same worker protocol: `livery_translator` runs
+inline inside `h1_server` for HTTP/1.1 (one request at a time per
+connection), while `livery_conn_translator` runs one multiplexed loop
+per connection for HTTP/2 and HTTP/3. Each adapter builds the request
+value and hands wire events to its translator, which starts one worker
+per admitted request, enforces `max_body`, batches flow-control credit,
+and reports disconnects and connection closure the same way on every
+protocol.
 
 `examples/livery_example_adapter.erl` is a complete, readable adapter that
 does exactly this, capturing the response in ETS instead of a socket so

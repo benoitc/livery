@@ -58,7 +58,8 @@ conn_translator_test_() ->
             fun overload_answers_503_and_stops_client/0,
             fun h3_overload_send_queue_full_does_not_block_admitted_post/0,
             fun await_and_run_preserves_first_event_and_exits_on_guard_down/0,
-            fun forward_other_delivers_non_http_and_unmatched_events/0
+            fun forward_other_delivers_non_http_and_unmatched_events/0,
+            fun forward_other_request_shape_draining_and_owner_down/0
         ]}.
 
 stop_sup(Pid) ->
@@ -558,6 +559,147 @@ expect_forwarded(Conn, Event) ->
         {?TAG, Conn, Event} -> ok
     after 1000 -> error({not_forwarded, Event})
     end.
+
+forward_other_request_shape_draining_and_owner_down() ->
+    Test = self(),
+    %% 1. await_and_run/4 exits when OwnerPid dies before the first wire event.
+    Guard = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    EarlyOwner = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    {AwPid, AwRef} = spawn_monitor(fun() ->
+        livery_conn_translator:await_and_run(?TAG, Guard, EarlyOwner, fun(_) -> error(never) end)
+    end),
+    EarlyOwner ! stop,
+    receive
+        {'DOWN', AwRef, process, AwPid, normal} -> ok
+    after 1000 -> error(await_and_run_did_not_exit_on_owner_down)
+    end,
+    Guard ! stop,
+
+    %% 2. Default 5-tuple request forwarding, draining suppression for
+    %% abandoned/overloaded POSTs, release forwarding, and owner-down cleanup.
+    Owner = spawn(fun() ->
+        Relay = fun Loop() ->
+            receive
+                stop ->
+                    ok;
+                Msg ->
+                    Test ! {owner_got, Msg},
+                    Loop()
+            end
+        end,
+        Relay()
+    end),
+    livery_req_sup:set_max_concurrent_requests(2),
+    Handler = fun(Req) ->
+        case livery_req:path(Req) of
+            <<"/early">> ->
+                livery_resp:text(200, <<"early">>);
+            <<"/release">> ->
+                ok = livery_translator:release(Req),
+                livery_resp:text(200, <<"released">>);
+            <<"/hold">> ->
+                Test ! holding,
+                Tag = livery_req:disconnect_tag(),
+                receive
+                    {Tag, _, Reason} -> Test ! {hold_disc, Reason}
+                after 2000 -> Test ! hold_timeout
+                end,
+                livery_resp:text(200, <<"held">>)
+        end
+    end,
+    C = start_conn(Handler, #{
+        forward_other => Owner,
+        on_abandoned => fun(Sid) -> Test ! {abandoned, Sid} end,
+        on_owner_down => fun() -> Test ! owner_down_called end
+    }),
+    Conn = maps:get(conn, C),
+
+    %% Abandoned POST: worker responds without reading body; wait for
+    %% on_abandoned (deterministic worker-exit sync), then verify late
+    %% body data is dropped rather than leaked to Owner.
+    wire(C, {request, 0, <<"POST">>, <<"/early">>, [], false}),
+    ?assertEqual(<<"early">>, recv_body(C, 0)),
+    receive
+        {owner_got, {?TAG, Conn, {request, 0, <<"POST">>, <<"/early">>, []}}} -> ok
+    after 1000 -> error(no_5tuple_request_0)
+    end,
+    receive
+        {abandoned, 0} -> ok
+    after 1000 -> error(no_abandoned_0)
+    end,
+    wire(C, {data, 0, <<"late-abandoned">>, true}),
+
+    %% Released stream 4 immediately forwards subsequent stream events to Owner.
+    wire(C, {request, 4, <<"POST">>, <<"/release">>, [], false}),
+    ?assertEqual(<<"released">>, recv_body(C, 4)),
+    receive
+        {owner_got, {?TAG, Conn, {request, 4, <<"POST">>, <<"/release">>, []}}} -> ok
+    after 1000 -> error(no_5tuple_request_4)
+    end,
+    wire(C, {data, 4, <<"wt-capsule">>, false}),
+    receive
+        {owner_got, {?TAG, Conn, {data, 4, <<"wt-capsule">>, false}}} -> ok
+    after 1000 -> error(released_stream_not_forwarded)
+    end,
+
+    %% Hold two workers to saturate admission (cap = 2), then send an
+    %% overloaded POST on stream 16 and verify its late data is also dropped.
+    wire(C, {request, 8, <<"GET">>, <<"/hold">>, [], true}),
+    wire(C, {request, 12, <<"GET">>, <<"/hold">>, [], true}),
+    receive
+        holding -> ok
+    after 1000 -> error(no_hold_1)
+    end,
+    receive
+        holding -> ok
+    after 1000 -> error(no_hold_2)
+    end,
+    wire(C, {request, 16, <<"POST">>, <<"/shed">>, [], false}),
+    ?assertEqual(503, recv_status(C, 16)),
+    wire(C, {data, 16, <<"late-overloaded">>, true}),
+
+    %% Killing Owner triggers on_owner_down and disconnects held workers.
+    Owner ! stop,
+    receive
+        owner_down_called -> ok
+    after 1000 -> error(on_owner_down_not_called)
+    end,
+    receive
+        {hold_disc, {connection_closed, owner_down}} -> ok
+    after 1000 -> error(no_hold_disc_1)
+    end,
+    receive
+        {hold_disc, {connection_closed, owner_down}} -> ok
+    after 1000 -> error(no_hold_disc_2)
+    end,
+    %% Neither abandoned stream 0 nor overloaded stream 16 leaked data to Owner.
+    ?assertEqual(
+        none,
+        receive
+            {owner_got, {?TAG, Conn, {data, Sid, _, _}}} when Sid =:= 0; Sid =:= 16 -> {leaked, Sid}
+        after 50 -> none
+        end
+    ),
+    close_and_wait(C),
+
+    %% 3. Opt-in 6-tuple request forwarding.
+    C2 = start_conn(fun(_) -> livery_resp:text(200, <<"ok">>) end, #{
+        forward_other => Test,
+        forward_request_end_stream => true
+    }),
+    Conn2 = maps:get(conn, C2),
+    wire(C2, {request, 0, <<"GET">>, <<"/six">>, [], true}),
+    ?assertEqual(<<"ok">>, recv_body(C2, 0)),
+    ?assertEqual(ok, expect_forwarded(Conn2, {request, 0, <<"GET">>, <<"/six">>, [], true})),
+    close_and_wait(C2).
 
 recv_body(#{run_ref := RunRef}, StreamId) ->
     receive

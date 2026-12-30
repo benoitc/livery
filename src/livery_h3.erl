@@ -606,13 +606,17 @@ make_connection_handler(BaseCtx, UserConnHandler) ->
 apply_conn_overrides(Overrides, BaseCtx, QuicConn) ->
     case maps:is_key(handler, Overrides) of
         true ->
-            Overrides;
+            %% Caller took over dispatch: restore quic_h3's default 5-tuple
+            %% request shape unless the override itself opted in.
+            maps:merge(#{request_end_stream => false}, Overrides);
         false ->
+            CustomOwner = maps:get(owner, Overrides, undefined),
             ConnCtx = BaseCtx#{
                 quic_conn => QuicConn,
-                forward_other => maps:get(owner, Overrides, undefined)
+                forward_other => CustomOwner,
+                forward_request_end_stream => maps:get(request_end_stream, Overrides, false)
             },
-            Owner = spawn_conn_owner(QuicConn, ConnCtx),
+            Owner = spawn_conn_owner(QuicConn, CustomOwner, ConnCtx),
             Overrides#{
                 owner => Owner,
                 handler => none,
@@ -620,12 +624,13 @@ apply_conn_overrides(Overrides, BaseCtx, QuicConn) ->
             }
     end.
 
--spec spawn_conn_owner(pid(), map()) -> pid().
-spawn_conn_owner(QuicConn, ConnCtx) ->
+-spec spawn_conn_owner(pid(), pid() | undefined, map()) -> pid().
+spawn_conn_owner(QuicConn, CustomOwner, ConnCtx) ->
     spawn(fun() ->
         livery_conn_translator:await_and_run(
             quic_h3,
             QuicConn,
+            CustomOwner,
             fun(H3Conn) -> conn_translator_opts(H3Conn, QuicConn, ConnCtx) end
         )
     end).
@@ -642,6 +647,8 @@ conn_translator_opts(H3Conn, QuicConn, ConnCtx) ->
         config => maps:get(config, ConnCtx),
         credit_threshold => maps:get(credit_threshold, ConnCtx),
         forward_other => maps:get(forward_other, ConnCtx),
+        forward_request_end_stream => maps:get(forward_request_end_stream, ConnCtx),
+        on_owner_down => fun() -> closed_guard(fun() -> quic_h3:close(H3Conn) end) end,
         build_request => fun(StreamId, Method, Path, Headers) ->
             build_conn_request(H3Conn, StreamId, Method, Path, Headers, ConnCtx)
         end,

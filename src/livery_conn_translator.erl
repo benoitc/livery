@@ -22,7 +22,11 @@ You do not call it directly.
 
 -include("livery.hrl").
 
--export([run/1, await_and_run/3]).
+%% Upper bound on remembered non-released HTTP stream IDs whose trailing
+%% body events should be dropped instead of forwarded to `forward_other'.
+-define(MAX_DRAINING, 256).
+
+-export([run/1, await_and_run/3, await_and_run/4]).
 
 -export_type([opts/0]).
 
@@ -45,12 +49,18 @@ You do not call it directly.
     credit => none | fun((term(), non_neg_integer()) -> term()),
     on_abandoned := none | fun((term()) -> term()),
     on_goaway => none | fun(() -> term()),
-    %% Optional process to receive connection events not owned by an active
-    %% HTTP request stream (for example `webtransport_h3_router' receiving
-    %% datagrams and WebTransport extension streams).
+    %% Optional process to receive connection events and request
+    %% notifications not owned by an active HTTP request stream (for example
+    %% `webtransport_h3_router' or a caller-supplied H3 connection owner).
     forward_other => pid() | undefined,
+    %% Whether forwarded `{request, ...}' notifications carry the trailing
+    %% `EndStream' flag (6-tuple) instead of `quic_h3''s default 5-tuple.
+    forward_request_end_stream => boolean(),
+    %% Optional callback invoked if `forward_other' exits, so the adapter
+    %% can close the underlying connection.
+    on_owner_down => none | fun(() -> term()),
     %% Optional first wire event already received before `run/1' started
-    %% (used by `await_and_run/3' so arrival order is preserved).
+    %% (used by `await_and_run/3,4' so arrival order is preserved).
     initial_event => {some, term()}
 }.
 
@@ -80,10 +90,15 @@ You do not call it directly.
     on_abandoned :: none | fun((term()) -> term()),
     on_goaway :: none | fun(() -> term()),
     forward_other :: pid() | undefined,
+    forward_mref :: reference() | undefined,
+    forward_req_end = false :: boolean(),
+    on_owner_down :: none | fun(() -> term()),
     closed = false :: boolean(),
     streams = #{} :: #{term() => #s{}},
     workers = #{} :: #{reference() => term()},
-    refs = #{} :: #{reference() => term()}
+    refs = #{} :: #{reference() => term()},
+    draining = #{} :: #{term() => true},
+    draining_order = queue:new() :: queue:queue(term())
 }).
 
 -type stream_state() :: #s{}.
@@ -99,35 +114,26 @@ run(Opts) ->
     loop(maybe_initial_event(Opts, C)).
 
 -spec init_state(opts()) -> state().
-init_state(
-    #{
-        tag := Tag,
-        conn := Conn,
-        adapter := Adapter,
-        stack := Stack,
-        handler := Handler,
-        max_body := Max,
-        config := Config,
-        credit_threshold := Threshold,
-        build_request := BuildRequest,
-        on_abandoned := OnAbandoned
-    } = Opts
-) ->
+init_state(#{tag := Tag, conn := Conn} = Opts) ->
+    ForwardOther = maps:get(forward_other, Opts, undefined),
     #c{
         tag = Tag,
         conn = Conn,
         cmref = erlang:monitor(process, Conn),
-        adapter = Adapter,
-        stack = Stack,
-        handler = Handler,
-        max = Max,
-        config = Config,
-        credit_threshold = Threshold,
-        build_request = BuildRequest,
+        adapter = maps:get(adapter, Opts),
+        stack = maps:get(stack, Opts),
+        handler = maps:get(handler, Opts),
+        max = maps:get(max_body, Opts),
+        config = maps:get(config, Opts),
+        credit_threshold = maps:get(credit_threshold, Opts),
+        build_request = maps:get(build_request, Opts),
         credit = maps:get(credit, Opts, none),
-        on_abandoned = OnAbandoned,
+        on_abandoned = maps:get(on_abandoned, Opts),
         on_goaway = maps:get(on_goaway, Opts, none),
-        forward_other = maps:get(forward_other, Opts, undefined)
+        forward_other = ForwardOther,
+        forward_mref = maybe_monitor(ForwardOther),
+        forward_req_end = maps:get(forward_request_end_stream, Opts, false),
+        on_owner_down = maps:get(on_owner_down, Opts, none)
     }.
 
 -spec maybe_initial_event(opts(), state()) -> state().
@@ -144,14 +150,29 @@ processed in arrival order. Exits cleanly if `GuardPid` dies before any
 event arrives.
 """.
 -spec await_and_run(atom(), pid(), fun((pid()) -> opts())) -> ok.
-await_and_run(Tag, GuardPid, BuildOpts) when is_atom(Tag), is_pid(GuardPid) ->
+await_and_run(Tag, GuardPid, BuildOpts) ->
+    await_and_run(Tag, GuardPid, undefined, BuildOpts).
+
+-doc """
+Like `await_and_run/3`, also watching an optional custom connection owner
+pid so the translator exits (letting the wire library close the
+connection) if that owner dies before the first event arrives.
+""".
+-spec await_and_run(atom(), pid(), pid() | undefined, fun((pid()) -> opts())) -> ok.
+await_and_run(Tag, GuardPid, OwnerPid, BuildOpts) when is_atom(Tag), is_pid(GuardPid) ->
     GRef = erlang:monitor(process, GuardPid),
+    ORef = maybe_monitor(OwnerPid),
     receive
         {Tag, Conn, FirstEvent} when is_pid(Conn) ->
             erlang:demonitor(GRef, [flush]),
+            maybe_demonitor(ORef),
             Opts = BuildOpts(Conn),
             run(Opts#{initial_event => {some, FirstEvent}});
         {'DOWN', GRef, process, GuardPid, _Reason} ->
+            maybe_demonitor(ORef),
+            ok;
+        {'DOWN', ORef, process, OwnerPid, _Reason} when is_reference(ORef) ->
+            erlang:demonitor(GRef, [flush]),
             ok
     end.
 
@@ -160,10 +181,13 @@ await_and_run(Tag, GuardPid, BuildOpts) when is_atom(Tag), is_pid(GuardPid) ->
 %%====================================================================
 
 -spec loop(state()) -> ok.
-loop(#c{closed = true, streams = Streams, cmref = CMRef}) when map_size(Streams) =:= 0 ->
+loop(#c{closed = true, streams = Streams, cmref = CMRef, forward_mref = FMRef}) when
+    map_size(Streams) =:= 0
+->
     erlang:demonitor(CMRef, [flush]),
+    maybe_demonitor(FMRef),
     ok;
-loop(#c{tag = Tag, conn = Conn, cmref = CMRef} = C) ->
+loop(#c{tag = Tag, conn = Conn, cmref = CMRef, forward_mref = FMRef} = C) ->
     receive
         {Tag, Conn, Event} ->
             loop(handle_wire(Event, C));
@@ -177,21 +201,29 @@ loop(#c{tag = Tag, conn = Conn, cmref = CMRef} = C) ->
             loop(on_released(Ref, C));
         {'DOWN', WMRef, process, _Worker, _Reason} when is_map_key(WMRef, C#c.workers) ->
             loop(on_worker_down(WMRef, C));
+        {'DOWN', FMRef, process, _Owner, _Reason} when is_reference(FMRef) ->
+            loop(owner_down(C));
         {'DOWN', CMRef, process, Conn, Reason} ->
             loop(conn_closed(Reason, C));
-        {'EXIT', Conn, Reason} ->
-            loop(conn_closed(Reason, C));
-        {'EXIT', _From, normal} ->
-            loop(C);
-        {'EXIT', _From, Reason} ->
-            _ = conn_closed(Reason, C),
-            exit(Reason)
+        {'EXIT', From, Reason} ->
+            loop(handle_exit(From, Reason, C))
     end.
+
+-spec handle_exit(pid(), term(), state()) -> state().
+handle_exit(Conn, Reason, #c{conn = Conn} = C) ->
+    conn_closed(Reason, C);
+handle_exit(_From, normal, C) ->
+    C;
+handle_exit(_From, Reason, C) ->
+    _ = conn_closed(Reason, C),
+    exit(Reason).
 
 -spec handle_wire(term(), state()) -> state().
 handle_wire({request, StreamId, Method, Path, Headers, EndStream}, C) ->
+    forward_request(StreamId, Method, Path, Headers, EndStream, C),
     start_stream(StreamId, Method, Path, Headers, EndStream, C);
 handle_wire({request, StreamId, Method, Path, Headers}, C) ->
+    forward_request(StreamId, Method, Path, Headers, false, C),
     start_stream(StreamId, Method, Path, Headers, false, C);
 handle_wire({data, StreamId, Chunk, Fin}, C) ->
     on_data(StreamId, Chunk, Fin, C);
@@ -264,8 +296,13 @@ admit_stream(
             register_worker(StreamId, Worker, Ref, BodyState, C);
         {error, _} ->
             overloaded(Adapter, Stream),
-            not EndStream andalso stop_client(StreamId, C#c.on_abandoned),
-            C
+            case EndStream of
+                true ->
+                    C;
+                false ->
+                    stop_client(StreamId, C#c.on_abandoned),
+                    track_draining(StreamId, C)
+            end
     end.
 
 -spec register_worker(
@@ -300,12 +337,12 @@ on_worker_down(WMRef, #c{streams = Streams, workers = Workers, refs = Refs} = C)
     {StreamId, Workers1} = maps:take(WMRef, Workers),
     case maps:take(StreamId, Streams) of
         {#s{ref = Ref, body = Body}, Streams1} ->
-            abandoned(StreamId, Body, C#c.on_abandoned),
-            C#c{
+            C1 = C#c{
                 streams = Streams1,
                 workers = Workers1,
                 refs = maps:remove(Ref, Refs)
-            };
+            },
+            abandoned(StreamId, Body, C1);
         error ->
             C#c{workers = Workers1}
     end.
@@ -321,8 +358,7 @@ on_data(StreamId, Chunk, Fin, #c{streams = Streams, max = Max} = C) ->
             S1 = handle_data(Chunk, Fin, Max, S),
             C#c{streams = Streams#{StreamId := S1}};
         error ->
-            forward({data, StreamId, Chunk, Fin}, C),
-            C
+            forward_or_drop(StreamId, {data, StreamId, Chunk, Fin}, Fin, C)
     end.
 
 -spec handle_data(binary(), boolean(), non_neg_integer() | infinity, stream_state()) ->
@@ -356,8 +392,7 @@ on_trailers(StreamId, Trailers, #c{streams = Streams} = C) ->
             send(S, {trailers, Trailers}),
             C#c{streams = Streams#{StreamId := S#s{body = finished}}};
         error ->
-            forward({trailers, StreamId, Trailers}, C),
-            C
+            forward_or_drop(StreamId, {trailers, StreamId, Trailers}, true, C)
     end.
 
 -spec on_reset(term(), term(), state()) -> state().
@@ -368,8 +403,7 @@ on_reset(StreamId, Reason, #c{streams = Streams} = C) ->
             S1 = fire_stream(S#s{body = finished}, Reason),
             C#c{streams = Streams#{StreamId := S1}};
         error ->
-            forward({stream_reset, StreamId, Reason}, C),
-            C
+            forward_or_drop(StreamId, {stream_reset, StreamId, Reason}, true, C)
     end.
 
 %%====================================================================
@@ -414,9 +448,27 @@ on_register_disconnect(Ref, Fun, C) ->
 on_local_reset(Ref, C) ->
     update_by_ref(Ref, fun(S) -> S#s{fired = true} end, C).
 
+%% Stream handed off (WebSocket / WebTransport): stop owning it immediately
+%% so any subsequent wire events on this stream reach `forward_other'
+%% instead of being swallowed before the exiting worker's DOWN arrives.
 -spec on_released(reference(), state()) -> state().
-on_released(Ref, C) ->
-    update_by_ref(Ref, fun(S) -> S#s{body = finished} end, C).
+on_released(Ref, #c{refs = Refs, streams = Streams, workers = Workers} = C) ->
+    case maps:take(Ref, Refs) of
+        {StreamId, Refs1} ->
+            case maps:take(StreamId, Streams) of
+                {#s{wmref = WMRef}, Streams1} ->
+                    erlang:demonitor(WMRef, [flush]),
+                    C#c{
+                        streams = Streams1,
+                        workers = maps:remove(WMRef, Workers),
+                        refs = Refs1
+                    };
+                error ->
+                    C#c{refs = Refs1}
+            end;
+        error ->
+            C
+    end.
 
 -spec update_by_ref(reference(), fun((stream_state()) -> stream_state()), state()) -> state().
 update_by_ref(Ref, Fun, #c{refs = Refs, streams = Streams} = C) ->
@@ -434,6 +486,11 @@ update_by_ref(Ref, Fun, #c{refs = Refs, streams = Streams} = C) ->
 %% Connection teardown
 %%====================================================================
 
+-spec owner_down(state()) -> state().
+owner_down(#c{on_owner_down = OnOwnerDown} = C) ->
+    call_zero(OnOwnerDown),
+    conn_closed(owner_down, C#c{forward_other = undefined, forward_mref = undefined}).
+
 -spec conn_closed(term(), state()) -> state().
 conn_closed(_Reason, #c{closed = true} = C) ->
     C;
@@ -445,6 +502,17 @@ conn_closed(Reason, #c{streams = Streams} = C) ->
 %%====================================================================
 %% Helpers
 %%====================================================================
+
+-spec maybe_monitor(pid() | undefined) -> reference() | undefined.
+maybe_monitor(Pid) when is_pid(Pid) -> erlang:monitor(process, Pid);
+maybe_monitor(_) -> undefined.
+
+-spec maybe_demonitor(reference() | undefined) -> ok.
+maybe_demonitor(Ref) when is_reference(Ref) ->
+    erlang:demonitor(Ref, [flush]),
+    ok;
+maybe_demonitor(_) ->
+    ok.
 
 -spec dropped_after(boolean()) -> dropping | dropped.
 dropped_after(true) -> dropped;
@@ -459,14 +527,55 @@ send(#s{worker = Worker, ref = Ref}, Msg) ->
 fire_stream(#s{fired = Fired, worker = Worker, ref = Ref, callbacks = Cbs} = S, Reason) ->
     S#s{fired = livery_disconnect:fire_once(Fired, Worker, Ref, Reason, Cbs)}.
 
--spec abandoned(term(), {accepting, non_neg_integer()} | finished | dropping | dropped, term()) ->
-    ok.
-abandoned(StreamId, {accepting, _}, OnAbandoned) ->
-    stop_client(StreamId, OnAbandoned);
-abandoned(StreamId, dropping, OnAbandoned) ->
-    stop_client(StreamId, OnAbandoned);
-abandoned(_StreamId, _Body, _OnAbandoned) ->
-    ok.
+-spec abandoned(term(), {accepting, non_neg_integer()} | finished | dropping | dropped, state()) ->
+    state().
+abandoned(StreamId, {accepting, _}, C) ->
+    stop_client(StreamId, C#c.on_abandoned),
+    track_draining(StreamId, C);
+abandoned(StreamId, dropping, C) ->
+    stop_client(StreamId, C#c.on_abandoned),
+    track_draining(StreamId, C);
+abandoned(_StreamId, _Body, C) ->
+    C.
+
+%% Remember a non-released HTTP stream whose body has not finished yet so
+%% trailing wire chunks are dropped rather than forwarded to `forward_other'.
+%% Bounded to `?MAX_DRAINING' entries so memory never grows without limit.
+-spec track_draining(term(), state()) -> state().
+track_draining(_StreamId, #c{forward_other = undefined} = C) ->
+    C;
+track_draining(StreamId, #c{draining = Draining} = C) when is_map_key(StreamId, Draining) ->
+    C;
+track_draining(StreamId, #c{draining = Draining, draining_order = Order} = C) ->
+    {Draining1, Order1} = evict_draining(Draining, Order),
+    C#c{
+        draining = Draining1#{StreamId => true},
+        draining_order = queue:in(StreamId, Order1)
+    }.
+
+-spec evict_draining(#{term() => true}, queue:queue(term())) ->
+    {#{term() => true}, queue:queue(term())}.
+evict_draining(Draining, Order) when map_size(Draining) < ?MAX_DRAINING ->
+    {Draining, Order};
+evict_draining(Draining, Order) ->
+    case queue:out(Order) of
+        {{value, OldId}, Order1} ->
+            evict_draining(maps:remove(OldId, Draining), Order1);
+        {empty, Order1} ->
+            {Draining, Order1}
+    end.
+
+-spec forward_or_drop(term(), term(), boolean(), state()) -> state().
+forward_or_drop(StreamId, _Event, Done, #c{draining = Draining} = C) when
+    is_map_key(StreamId, Draining)
+->
+    case Done of
+        true -> C#c{draining = maps:remove(StreamId, Draining)};
+        false -> C
+    end;
+forward_or_drop(_StreamId, Event, _Done, C) ->
+    forward(Event, C),
+    C.
 
 -spec stop_client(term(), none | fun((term()) -> term())) -> ok.
 stop_client(StreamId, OnAbandoned) when is_function(OnAbandoned, 1) ->
@@ -476,11 +585,23 @@ stop_client(_StreamId, _OnAbandoned) ->
     ok.
 
 -spec call_goaway(none | fun(() -> term())) -> ok.
-call_goaway(Fun) when is_function(Fun, 0) ->
+call_goaway(Fun) ->
+    call_zero(Fun).
+
+-spec call_zero(none | fun(() -> term())) -> ok.
+call_zero(Fun) when is_function(Fun, 0) ->
     _ = Fun(),
     ok;
-call_goaway(_) ->
+call_zero(_) ->
     ok.
+
+-spec forward_request(term(), binary(), binary(), [{binary(), binary()}], boolean(), state()) -> ok.
+forward_request(_StreamId, _Method, _Path, _Headers, _EndStream, #c{forward_other = undefined}) ->
+    ok;
+forward_request(StreamId, Method, Path, Headers, EndStream, #c{forward_req_end = true} = C) ->
+    forward({request, StreamId, Method, Path, Headers, EndStream}, C);
+forward_request(StreamId, Method, Path, Headers, _EndStream, C) ->
+    forward({request, StreamId, Method, Path, Headers}, C).
 
 -spec forward(term(), state()) -> ok.
 forward(_Event, #c{forward_other = undefined}) ->

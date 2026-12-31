@@ -17,11 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Livery now uses `quic` 3.6.1 and enables `notify_peer_address => true`
-  on HTTP/3 listeners so `livery_h3` caches the peer address per
-  connection and updates it on `{peer_address_changed, Old, New}` events
-  (RFC 9000 section 9) without a per-request `quic_connection:peername/1`
-  call.
+- Livery now uses `h2` 0.23.0 and `quic` 3.6.1. `livery_h2` sends
+  receive flow-control credit and stream cancellations asynchronously
+  via `h2:consume_async/3` and `h2:cancel_async/2,3`, and `livery_h3`
+  enables `notify_peer_address => true` so it caches the peer address
+  per connection and updates it on `{peer_address_changed, Old, New}`
+  events (RFC 9000 section 9) without a per-request
+  `quic_connection:peername/1` call.
 - HTTP/2 responses that end on headers (`204`, `304`, `HEAD`, empty
   bodies, and `503` overload refusals) now coalesce through
   `h2:respond/5` in a single batched call instead of `send_response/4`

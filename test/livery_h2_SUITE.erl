@@ -691,7 +691,8 @@ send_to_gone_client_is_closed(_Config) ->
     ?assertEqual(
         {error, closed}, livery_h2:send_headers(Stream, 200, [], #{end_stream => true})
     ),
-    ?assertEqual({error, closed}, livery_h2:send_trailers(Stream, [{<<"x">>, <<"y">>}])).
+    ?assertEqual({error, closed}, livery_h2:send_trailers(Stream, [{<<"x">>, <<"y">>}])),
+    ?assertEqual(ok, livery_h2:reset(Stream, closed)).
 
 %% Regression: livery_req:peer/1 carries the client address on plain
 %% HTTP/2 requests (it used to be undefined).

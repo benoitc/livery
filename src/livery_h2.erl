@@ -14,8 +14,8 @@ handler. Each accepted connection runs `livery_conn_translator` inside
    set on `HEADERS`).
 3. Routes `{h2, Conn, {data | trailers | stream_reset, StreamId, ...}}`
    into `{livery_body, Ref, _}` messages for each active stream's
-   worker, enforces `max_body`, and batches `h2:consume/3` flow-control
-   credit.
+   worker, enforces `max_body`, and batches `h2:consume_async/3`
+   flow-control credit.
 
 Response emission goes through `livery:emit/3` and lands on the
 adapter callbacks (`send_headers/4`, `send_full/5`, `send_data/3`,
@@ -219,8 +219,7 @@ closed_guard(Fun) ->
 
 -spec reset(stream(), term()) -> ok.
 reset({Conn, StreamId, _Alpn}, _Reason) ->
-    _ = h2:cancel(Conn, StreamId),
-    ok.
+    h2:cancel_async(Conn, StreamId).
 
 -spec peer_info(stream()) -> livery_adapter:peer_info().
 peer_info({Conn, _StreamId, Alpn}) ->
@@ -455,15 +454,15 @@ serve_connection(Conn, ConnInfo, Ctx) ->
             build_conn_request(Conn, StreamId, Method, Path, Headers, Alpn, Peer, Tls)
         end,
         %% Flow control: the window opens only as the handler reads, batched
-        %% to half the stream window to halve WINDOW_UPDATE frames and sync
-        %% consume calls.
+        %% to half the stream window and cast asynchronously so the shared
+        %% translator never waits on WINDOW_UPDATE socket writes.
         credit => fun(StreamId, Bytes) ->
-            closed_guard(fun() -> h2:consume(Conn, StreamId, Bytes) end)
+            h2:consume_async(Conn, StreamId, Bytes)
         end,
         %% The response is out; RST_STREAM(NO_ERROR) tells the client to
         %% stop sending the rest (RFC 9113 Section 8.1).
         on_abandoned => fun(StreamId) ->
-            closed_guard(fun() -> h2:cancel(Conn, StreamId, no_error) end)
+            h2:cancel_async(Conn, StreamId, no_error)
         end,
         %% Peer sent GOAWAY: reply with a graceful GOAWAY so in-flight
         %% streams finish before closing (RFC 9113 Section 6.8).

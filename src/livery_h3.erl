@@ -7,9 +7,11 @@ handler. Each accepted QUIC connection spawns one owner process running
 `livery_conn_translator` (`handler => none`, `request_end_stream => true`),
 which:
 
-1. Caches the immutable `quic` connection pid once per connection and
-   reads the current peer address per request so QUIC connection
-   migration and NAT rebinding (RFC 9000 Section 9) are reflected.
+1. Caches the immutable `quic` connection pid and initial peer address
+   once per connection, enabling `notify_peer_address => true` so
+   `{peer_address_changed, Old, New}` updates the cached peer across
+   QUIC migration and NAT rebinding (RFC 9000 section 9) without a
+   per-request `peername/1` call.
 2. Builds a `#livery_req{}` and spawns one `livery_req_proc` worker for
    each inbound request (skipping body messages when `END_STREAM` arrived
    with `HEADERS`).
@@ -525,6 +527,7 @@ build_h3_opts(Opts, Stack, Handler) ->
         quic_opts => QuicOpts,
         handler => none,
         request_end_stream => true,
+        notify_peer_address => true,
         connection_handler => make_connection_handler(BaseCtx, UserConnHandler)
     },
     maps:merge(
@@ -622,6 +625,7 @@ apply_conn_overrides(Overrides, BaseCtx, QuicConn) ->
             CustomOwner = maps:get(owner, Overrides, undefined),
             ConnCtx = BaseCtx#{
                 quic_conn => QuicConn,
+                peer => quic_peer(QuicConn),
                 forward_other => CustomOwner,
                 forward_request_end_stream => maps:get(request_end_stream, Overrides, false)
             },
@@ -655,6 +659,7 @@ conn_translator_opts(H3Conn, QuicConn, ConnCtx) ->
         max_body => maps:get(max_body, ConnCtx),
         config => maps:get(config, ConnCtx),
         credit_threshold => maps:get(credit_threshold, ConnCtx),
+        peer => maps:get(peer, ConnCtx),
         forward_other => maps:get(forward_other, ConnCtx),
         forward_request_end_stream => maps:get(forward_request_end_stream, ConnCtx),
         on_owner_down => fun() -> closed_guard(fun() -> quic_h3:close(H3Conn) end) end,
@@ -706,9 +711,6 @@ build_conn_request(
         adapter = ?MODULE,
         stream = {Conn, StreamId},
         engine_pid = Conn,
-        %% RFC 9000 Section 9: a QUIC peer can migrate or rebind NAT at any
-        %% time, so read the current peer from the cached `QuicConn'.
-        peer = quic_peer(QuicConn),
         %% HTTP/3 always runs over TLS, so the map is always there.
         tls = req_tls(QuicConn, WantsCert)
     },

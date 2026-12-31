@@ -65,7 +65,8 @@ conn_translator_test_() ->
             fun concurrent_multiplexed_uploads_with_one_stream_reset/0,
             fun admission_refusal_during_active_uploads/0,
             fun draining_order_stays_bounded_under_steady_churn/0,
-            fun overload_skips_build_request_when_build_stream_provided/0
+            fun overload_skips_build_request_when_build_stream_provided/0,
+            fun peer_updates_on_peer_address_changed_event/0
         ]}.
 
 stop_sup(Pid) ->
@@ -1122,6 +1123,44 @@ overload_skips_build_request_when_build_stream_provided() ->
     after 1000 -> error(no_ok_for_1)
     end,
     close_and_wait(C).
+
+peer_updates_on_peer_address_changed_event() ->
+    Test = self(),
+    Owner = spawn_link(fun() ->
+        Loop = fun F() ->
+            receive
+                {?TAG, _, {peer_address_changed, _, _} = Ev} ->
+                    Test ! {owner_event, Ev},
+                    F();
+                _ ->
+                    F()
+            end
+        end,
+        Loop()
+    end),
+    Handler = fun(Req) ->
+        {_, Port} = livery_req:peer(Req),
+        livery_resp:text(200, integer_to_binary(Port))
+    end,
+    Addr1 = {{127, 0, 0, 1}, 40001},
+    Addr2 = {{127, 0, 0, 1}, 40002},
+    C = start_conn(Handler, #{peer => Addr1, forward_other => Owner}),
+    wire(C, {request, 1, <<"GET">>, <<"/1">>, [], true}),
+    ?assertEqual(<<"40001">>, recv_body(C, 1)),
+    wire(C, {peer_address_changed, Addr1, Addr2}),
+    wire(C, {request, 3, <<"GET">>, <<"/2">>, [], true}),
+    ?assertEqual(<<"40002">>, recv_body(C, 3)),
+    receive
+        {owner_event, {peer_address_changed, Addr1, Addr2}} -> ok
+    after 1000 -> error(owner_missed_migration)
+    end,
+    %% Validation rollback reverts peer back to Addr1.
+    wire(C, {peer_address_changed, Addr2, Addr1}),
+    wire(C, {request, 5, <<"GET">>, <<"/3">>, [], true}),
+    ?assertEqual(<<"40001">>, recv_body(C, 5)),
+    close_and_wait(C),
+    unlink(Owner),
+    exit(Owner, kill).
 
 recv_body(#{run_ref := RunRef}, StreamId) ->
     receive

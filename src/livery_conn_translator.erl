@@ -55,6 +55,9 @@ You do not call it directly.
     max_body := non_neg_integer() | infinity,
     config := term(),
     credit_threshold := non_neg_integer(),
+    %% Optional connection peer address cached in the translator and updated
+    %% on `{peer_address_changed, Old, New}' events (e.g. QUIC migration).
+    peer => {inet:ip_address(), inet:port_number()} | undefined,
     build_request := build_request_fun(),
     %% Optional lightweight stream-handle builder used when admission refuses
     %% a request so overload shedding skips `build_request' (and per-request
@@ -99,6 +102,7 @@ You do not call it directly.
     max :: non_neg_integer() | infinity,
     config :: term(),
     credit_threshold :: non_neg_integer(),
+    peer :: {inet:ip_address(), inet:port_number()} | undefined,
     build_request :: build_request_fun(),
     build_stream :: undefined | fun((term()) -> livery_adapter:stream()),
     credit :: none | fun((term(), non_neg_integer()) -> term()),
@@ -112,9 +116,7 @@ You do not call it directly.
     streams = #{} :: #{term() => #s{}},
     workers = #{} :: #{reference() => term()},
     refs = #{} :: #{reference() => term()},
-    draining = #{} :: #{term() => true},
-    draining_order = queue:new() :: queue:queue(term()),
-    draining_qlen = 0 :: non_neg_integer()
+    draining = {#{}, queue:new(), 0} :: {#{term() => true}, queue:queue(term()), non_neg_integer()}
 }).
 
 -type stream_state() :: #s{}.
@@ -142,6 +144,7 @@ init_state(#{tag := Tag, conn := Conn} = Opts) ->
         max = maps:get(max_body, Opts),
         config = maps:get(config, Opts),
         credit_threshold = maps:get(credit_threshold, Opts),
+        peer = maps:get(peer, Opts, undefined),
         build_request = maps:get(build_request, Opts),
         build_stream = maps:get(build_stream, Opts, undefined),
         credit = maps:get(credit, Opts, none),
@@ -153,7 +156,6 @@ init_state(#{tag := Tag, conn := Conn} = Opts) ->
         on_owner_down = maps:get(on_owner_down, Opts, none)
     }.
 
--spec maybe_initial_event(opts(), state()) -> state().
 maybe_initial_event(#{initial_event := {some, Event}}, C) ->
     handle_wire(Event, C);
 maybe_initial_event(_Opts, C) ->
@@ -226,7 +228,6 @@ loop(#c{tag = Tag, conn = Conn, cmref = CMRef, forward_mref = FMRef} = C) ->
             loop(handle_exit(From, Reason, C))
     end.
 
--spec handle_exit(pid(), term(), state()) -> state().
 handle_exit(Conn, Reason, #c{conn = Conn} = C) ->
     conn_closed(Reason, C);
 handle_exit(_From, normal, C) ->
@@ -235,7 +236,6 @@ handle_exit(_From, Reason, C) ->
     _ = conn_closed(Reason, C),
     exit(Reason).
 
--spec handle_wire(term(), state()) -> state().
 handle_wire({request, StreamId, Method, Path, Headers, EndStream}, C) ->
     forward_request(StreamId, Method, Path, Headers, EndStream, C),
     start_stream(StreamId, Method, Path, Headers, EndStream, C);
@@ -250,11 +250,10 @@ handle_wire({stream_reset, StreamId, Reason}, C) ->
     on_reset(StreamId, Reason, C);
 handle_wire({stop_sending, StreamId, ErrorCode}, C) ->
     on_stop_sending(StreamId, ErrorCode, C);
-handle_wire({goaway, _LastStreamId, _ErrorCode} = Event, C) ->
-    call_zero(C#c.on_goaway),
+handle_wire({peer_address_changed, _Old, New} = Event, C) ->
     forward(Event, C),
-    C;
-handle_wire({goaway, _Id} = Event, C) ->
+    C#c{peer = New};
+handle_wire(Event, C) when is_tuple(Event), element(1, Event) =:= goaway ->
     call_zero(C#c.on_goaway),
     forward(Event, C),
     C;
@@ -292,7 +291,13 @@ prepare_request(StreamId, Method, Path, Headers, EndStream, #c{build_request = B
     {Req0, Stream, RawQuery} = BuildRequest(StreamId, Method, Path, Headers),
     Ref = make_ref(),
     {Reader, BodyState} = initial_body(EndStream, Ref),
+    Peer =
+        case Req0#livery_req.peer of
+            undefined -> C#c.peer;
+            Existing -> Existing
+        end,
     Req = Req0#livery_req{
+        peer = Peer,
         body = {stream, Reader},
         raw_query = RawQuery,
         notifier_pid = self(),
@@ -316,9 +321,6 @@ shed_stream(StreamId, Stream, EndStream, C) ->
         false -> abandon_stream(StreamId, C)
     end.
 
--spec register_worker(
-    term(), pid(), reference(), {accepting, non_neg_integer()} | finished, state()
-) -> state().
 register_worker(
     StreamId, Worker, Ref, BodyState, #c{streams = Streams, workers = Workers, refs = Refs} = C
 ) ->
@@ -336,14 +338,11 @@ register_worker(
         refs = Refs#{Ref => StreamId}
     }.
 
--spec initial_body(boolean(), reference()) ->
-    {livery_body:reader(), {accepting, non_neg_integer()} | finished}.
 initial_body(true, Ref) ->
     {livery_body:new_ended(Ref), finished};
 initial_body(false, Ref) ->
     {livery_body:new(Ref, self()), {accepting, 0}}.
 
--spec on_worker_down(reference(), state()) -> state().
 on_worker_down(WMRef, #c{streams = Streams, workers = Workers, refs = Refs} = C) ->
     {StreamId, Workers1} = maps:take(WMRef, Workers),
     case maps:take(StreamId, Streams) of
@@ -362,7 +361,6 @@ on_worker_down(WMRef, #c{streams = Streams, workers = Workers, refs = Refs} = C)
 %% Stream events
 %%====================================================================
 
--spec on_data(term(), binary(), boolean(), state()) -> state().
 on_data(StreamId, Chunk, Fin, #c{streams = Streams, max = Max} = C) ->
     case maps:find(StreamId, Streams) of
         {ok, S} ->
@@ -372,8 +370,6 @@ on_data(StreamId, Chunk, Fin, #c{streams = Streams, max = Max} = C) ->
             forward_or_drop(StreamId, {data, StreamId, Chunk, Fin}, Fin, C)
     end.
 
--spec handle_data(binary(), boolean(), non_neg_integer() | infinity, stream_state()) ->
-    stream_state().
 handle_data(_Chunk, Fin, _Max, #s{body = dropping} = S) ->
     S#s{body = dropped_after(Fin)};
 handle_data(_Chunk, _Fin, _Max, #s{body = Done} = S) when
@@ -396,7 +392,6 @@ handle_data(Chunk, Fin, Max, #s{body = {accepting, Bytes}} = S) ->
             S#s{body = dropped_after(Fin)}
     end.
 
--spec on_trailers(term(), [{binary(), binary()}], state()) -> state().
 on_trailers(StreamId, Trailers, #c{streams = Streams} = C) ->
     case maps:find(StreamId, Streams) of
         {ok, S} ->
@@ -406,7 +401,6 @@ on_trailers(StreamId, Trailers, #c{streams = Streams} = C) ->
             forward_or_drop(StreamId, {trailers, StreamId, Trailers}, true, C)
     end.
 
--spec on_reset(term(), term(), state()) -> state().
 on_reset(StreamId, Reason, #c{streams = Streams} = C) ->
     case maps:find(StreamId, Streams) of
         {ok, S} ->
@@ -420,7 +414,6 @@ on_reset(StreamId, Reason, #c{streams = Streams} = C) ->
 %% RFC 9114 Section 4.1.1: a client's STOP_SENDING cancels only the response
 %% direction. Fire disconnect notifications for the worker, but leave the
 %% incoming request body open so any remaining chunks still arrive normally.
--spec on_stop_sending(term(), term(), state()) -> state().
 on_stop_sending(StreamId, ErrorCode, #c{streams = Streams} = C) ->
     case maps:find(StreamId, Streams) of
         {ok, S} ->
@@ -434,7 +427,6 @@ on_stop_sending(StreamId, ErrorCode, #c{streams = Streams} = C) ->
 %% Worker signals
 %%====================================================================
 
--spec on_demand(reference(), non_neg_integer(), state()) -> state().
 on_demand(Ref, Bytes, #c{credit = Credit, credit_threshold = Threshold} = C) when
     is_function(Credit, 2)
 ->
@@ -564,18 +556,12 @@ abandon_stream(StreamId, C) ->
 %% Bounded to `?MAX_DRAINING' entries so memory never grows without limit.
 track_draining(_StreamId, #c{forward_other = undefined} = C) ->
     C;
-track_draining(StreamId, #c{draining = Draining} = C) when is_map_key(StreamId, Draining) ->
+track_draining(StreamId, #c{draining = {Draining, _, _}} = C) when is_map_key(StreamId, Draining) ->
     C;
-track_draining(
-    StreamId, #c{draining = Draining, draining_order = Order0, draining_qlen = QLen0} = C
-) ->
+track_draining(StreamId, #c{draining = {Draining, Order0, QLen0}} = C) ->
     {Order1, QLen1} = compact_draining(Draining, Order0, QLen0),
     {Draining1, Order2, QLen2} = evict_draining(Draining, Order1, QLen1),
-    C#c{
-        draining = Draining1#{StreamId => true},
-        draining_order = queue:in(StreamId, Order2),
-        draining_qlen = QLen2 + 1
-    }.
+    C#c{draining = {Draining1#{StreamId => true}, queue:in(StreamId, Order2), QLen2 + 1}}.
 
 %% Drop stale finished stream IDs from `draining_order' once it reaches
 %% `2 * ?MAX_DRAINING', bounding queue memory even when one stream stays
@@ -596,16 +582,16 @@ evict_draining(Draining, Order, QLen) ->
             {Draining, Order1, 0}
     end.
 
-forward_or_drop(StreamId, _Event, true, #c{draining = Draining} = C) when
+forward_or_drop(StreamId, _Event, true, #c{draining = {Draining, Order, QLen}} = C) when
     is_map_key(StreamId, Draining)
 ->
     case maps:remove(StreamId, Draining) of
         Empty when map_size(Empty) =:= 0 ->
-            C#c{draining = Empty, draining_order = queue:new(), draining_qlen = 0};
+            C#c{draining = {Empty, queue:new(), 0}};
         Draining1 ->
-            C#c{draining = Draining1}
+            C#c{draining = {Draining1, Order, QLen}}
     end;
-forward_or_drop(StreamId, _Event, false, #c{draining = Draining} = C) when
+forward_or_drop(StreamId, _Event, false, #c{draining = {Draining, _, _}} = C) when
     is_map_key(StreamId, Draining)
 ->
     C;

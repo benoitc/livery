@@ -445,17 +445,34 @@ peer_updates_after_migration(Config) ->
     try
         QuicConn = quic_h3:get_quic_conn(Conn),
         {ok, {_, ClientPortBefore}} = quic:sockname(QuicConn),
-        {200, _, BodyBefore, _} = get_on_conn(Conn, <<"/before">>),
-        PortBefore = binary_to_integer(BodyBefore),
-        ?assertEqual(ClientPortBefore, PortBefore),
-        ok = migrate_when_ready(QuicConn, 40),
-        {ok, {_, ClientPortAfter}} = quic:sockname(QuicConn),
-        ?assertNotEqual(ClientPortBefore, ClientPortAfter),
-        {200, _, BodyAfter, _} = get_on_conn(Conn, <<"/after">>),
-        PortAfter = binary_to_integer(BodyAfter),
-        ?assertEqual(ClientPortAfter, PortAfter)
+        Self = self(),
+        erlang:trace(all, true, [call, {tracer, Self}]),
+        erlang:trace_pattern({quic_connection, peername, 1}, true, [local]),
+        try
+            {200, _, BodyBefore, _} = get_on_conn(Conn, <<"/before">>),
+            PortBefore = binary_to_integer(BodyBefore),
+            ?assertEqual(ClientPortBefore, PortBefore),
+            ok = migrate_when_ready(QuicConn, 40),
+            {ok, {_, ClientPortAfter}} = quic:sockname(QuicConn),
+            ?assertNotEqual(ClientPortBefore, ClientPortAfter),
+            {200, _, BodyAfter, _} = get_on_conn(Conn, <<"/after">>),
+            PortAfter = binary_to_integer(BodyAfter),
+            ?assertEqual(ClientPortAfter, PortAfter)
+        after
+            erlang:trace(all, false, [call, {tracer, Self}]),
+            erlang:trace_pattern({quic_connection, peername, 1}, false, [local])
+        end,
+        ?assertEqual(0, count_peername_calls(0))
     after
         catch quic_h3:close(Conn)
+    end.
+
+count_peername_calls(N) ->
+    receive
+        {trace, _, call, {quic_connection, peername, _}} ->
+            count_peername_calls(N + 1)
+    after 0 ->
+        N
     end.
 
 migrate_when_ready(_QuicConn, 0) ->

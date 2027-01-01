@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.4] - 2027-01-01
+
+A maintenance release updating `quic` to 3.7.0, `webtransport` to
+0.5.20, and `hackney` to 4.15.4. Public APIs and behaviour are
+unchanged.
+
+### Changed
+
+- Livery now uses `quic` 3.7.0, `webtransport` 0.5.20, and `hackney`
+  4.15.4. Over HTTP/3, servers with longer certificate chains now split
+  handshake CRYPTO data within the unvalidated-address amplification
+  limit (RFC 9000 section 8.1) so handshakes complete when a client's
+  port changes, and preferred-address probing reuses and bounds peer
+  connection IDs (RFC 9000 sections 9.5, 9.6.2, 18.2). If you also use
+  `quic` for Erlang distribution in the same node, upgrade all cluster
+  nodes together because `quic` 3.7.0 changes the distribution handshake
+  framing.
+
 ## [0.19.3] - 2027-01-01
 
 A maintenance and performance release: fixes a WebSocket upgrade race

@@ -27,6 +27,8 @@
     json_response/1,
     empty_response/1,
     end_stream_headers_coalesced/1,
+    full_response_uses_sync_respond/1,
+    oversized_response_headers_async/1,
     streaming_chunked_response/1,
     sse_response/1,
     echo_buffered_body/1,
@@ -58,6 +60,8 @@ all() ->
         json_response,
         empty_response,
         end_stream_headers_coalesced,
+        full_response_uses_sync_respond,
+        oversized_response_headers_async,
         streaming_chunked_response,
         sse_response,
         echo_buffered_body,
@@ -131,14 +135,17 @@ empty_response(Config) ->
     ?assertEqual(204, Status),
     ?assertEqual(<<>>, Body).
 
-%% Headers-only terminating responses (204, empty full body, HEAD, and
-%% admission-overload 503) must coalesce through h2:respond/5 in a single
-%% batched call instead of send_response/4 + send_data(<<>>, true).
+%% Headers-only terminating responses (204, empty full body, and
+%% admission-overload 503) must coalesce through h2:respond_async/5 in a
+%% single non-blocking cast instead of send_response/4 + send_data(<<>>, true).
+%% A HEAD handler returning a non-empty full response still coalesces via
+%% h2:respond/5 without calling send_data/4.
 end_stream_headers_coalesced(Config) ->
     Port = ?config(port, Config),
     {ok, Conn} = h2:connect("127.0.0.1", Port, #{transport => tcp}),
     Self = self(),
     erlang:trace(all, true, [call, {tracer, Self}]),
+    erlang:trace_pattern({h2, respond_async, 5}, true, [local]),
     erlang:trace_pattern({h2, respond, 5}, true, [local]),
     erlang:trace_pattern({h2, send_data, 4}, true, [local]),
     try
@@ -171,20 +178,64 @@ end_stream_headers_coalesced(Config) ->
         end
     after
         erlang:trace(all, false, [call, {tracer, Self}]),
+        erlang:trace_pattern({h2, respond_async, 5}, false, [local]),
         erlang:trace_pattern({h2, respond, 5}, false, [local]),
         erlang:trace_pattern({h2, send_data, 4}, false, [local]),
         h2:close(Conn)
     end,
-    {RespondCalls, SendDataCalls} = drain_h2_trace(0, 0),
+    {AsyncCalls, SyncCalls, SendDataCalls} = drain_h2_trace(0, 0, 0),
     ?assertEqual(0, SendDataCalls),
-    ?assertEqual(5, RespondCalls).
+    ?assertEqual(1, SyncCalls),
+    ?assertEqual(4, AsyncCalls).
 
-drain_h2_trace(R, D) ->
+%% Full responses with bodies stay on synchronous h2:respond/5 so
+%% backpressure and multi-stream coalescing hold across body sizes.
+full_response_uses_sync_respond(Config) ->
+    Port = ?config(port, Config),
+    {ok, Conn} = h2:connect("127.0.0.1", Port, #{
+        transport => tcp,
+        connection_window_size => 1048576,
+        settings => #{initial_window_size => 262144}
+    }),
+    Self = self(),
+    erlang:trace(all, true, [call, {tracer, Self}]),
+    erlang:trace_pattern({h2, respond_async, 5}, true, [local]),
+    erlang:trace_pattern({h2, respond, 5}, true, [local]),
+    try
+        {ok, S1} = h2:request(Conn, <<"GET">>, <<"/small">>, base_headers(<<"GET">>, <<"/small">>)),
+        {200, _, B1, _} = collect_response(Conn, S1, undefined, [], [], undefined),
+        ?assertEqual(<<"hello">>, B1),
+        {ok, S2} = h2:request(
+            Conn, <<"GET">>, <<"/64k1">>, base_headers(<<"GET">>, <<"/64k1">>)
+        ),
+        {200, _, B2, _} = collect_response(Conn, S2, undefined, [], [], undefined),
+        ?assertEqual(binary:copy(<<"b">>, 65537), B2)
+    after
+        erlang:trace(all, false, [call, {tracer, Self}]),
+        erlang:trace_pattern({h2, respond_async, 5}, false, [local]),
+        erlang:trace_pattern({h2, respond, 5}, false, [local]),
+        h2:close(Conn)
+    end,
+    {AsyncCalls, SyncCalls, _} = drain_h2_trace(0, 0, 0),
+    ?assertEqual(0, AsyncCalls),
+    ?assertEqual(2, SyncCalls).
+
+%% Oversized response headers (> 16 KiB default max frame size) on a
+%% headers-only terminating response (204) still arrive intact via
+%% h2:respond_async/5's internal CONTINUATION fallback.
+oversized_response_headers_async(Config) ->
+    {Status, Headers, Body, _} = get(Config, <<"/">>),
+    ?assertEqual(204, Status),
+    ?assertEqual(<<>>, Body),
+    ?assertEqual(binary:copy(<<"v">>, 20000), header(<<"x-big">>, Headers)).
+
+drain_h2_trace(A, R, D) ->
     receive
-        {trace, _, call, {h2, respond, _}} -> drain_h2_trace(R + 1, D);
-        {trace, _, call, {h2, send_data, _}} -> drain_h2_trace(R, D + 1)
+        {trace, _, call, {h2, respond_async, _}} -> drain_h2_trace(A + 1, R, D);
+        {trace, _, call, {h2, respond, _}} -> drain_h2_trace(A, R + 1, D);
+        {trace, _, call, {h2, send_data, _}} -> drain_h2_trace(A, R, D + 1)
     after 0 ->
-        {R, D}
+        {A, R, D}
     end.
 
 streaming_chunked_response(Config) ->
@@ -265,6 +316,18 @@ stack_for(body_read_infinity_unblocks_on_connection_close) ->
 stack_for(_TC) ->
     [].
 
+handler_for(full_response_uses_sync_respond) ->
+    fun(R) ->
+        case livery_req:path(R) of
+            <<"/small">> -> livery_resp:text(200, <<"hello">>);
+            <<"/64k1">> -> livery_resp:text(200, binary:copy(<<"b">>, 65537))
+        end
+    end;
+handler_for(oversized_response_headers_async) ->
+    fun(_R) ->
+        Resp = livery_resp:empty(204),
+        livery_resp:with_header(<<"x-big">>, binary:copy(<<"v">>, 20000), Resp)
+    end;
 handler_for(end_stream_headers_coalesced) ->
     Parent = self(),
     fun(R) ->
@@ -685,6 +748,10 @@ send_to_gone_client_is_closed(_Config) ->
     end,
     Stream = {Dead, 1, <<"h2">>},
     ?assertEqual({error, closed}, livery_h2:send_full(Stream, 200, [], <<"body">>, #{})),
+    ?assertEqual(
+        {error, closed},
+        livery_h2:send_full(Stream, 200, [], binary:copy(<<"x">>, 65537), #{})
+    ),
     ?assertEqual(
         {error, closed}, livery_h2:send_data(Stream, <<"body">>, #{end_stream => true})
     ),

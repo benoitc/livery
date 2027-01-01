@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.3] - 2027-01-01
+
+A maintenance and performance release: fixes a WebSocket upgrade race
+over HTTP/2 and HTTP/3 where a client's first frame could be dropped
+right after `200`, moves to `h2` 0.24.0 (batching TLS HTTP/2 socket
+reads and handing off headers-only terminating responses asynchronously
+so overload shedding never blocks the connection loop), and sizes
+one-shot `gzip` and `deflate` zlib windows to the response body under
+16 KiB. Public APIs and behaviour are unchanged.
+
+### Fixed
+
+- WebSocket upgrades over HTTP/2 and HTTP/3 (RFC 8441, RFC 9220) now
+  register the WebSocket session as the stream handler before sending
+  the `200` response, so a client frame sent immediately after `200`
+  (or pipelined ahead of it) is never dropped before the session takes
+  ownership of the stream.
+
 ### Changed
 
 - Livery now uses `h2` 0.24.0. Headers-only terminating HTTP/2

@@ -2,9 +2,12 @@
 -moduledoc """
 Built-in `deflate` content-coding over OTP `zlib`.
 
-Emits zlib-wrapped DEFLATE (RFC 1950, WindowBits 15), which is the
-spec-correct `deflate` content-coding (NOT raw DEFLATE). Decodes with
-`zlib:uncompress/1` and any conformant client.
+Emits zlib-wrapped DEFLATE (RFC 1950), which is the spec-correct
+`deflate` content-coding (NOT raw DEFLATE). One-shot compression sizes
+the zlib window (11..15 bits, RFC 1950 section 2.2) and memory level to
+the body length via `livery_codec_zlib:compress/2`, while streaming uses
+a full 32 KiB window (WindowBits 15). Decodes with `zlib:uncompress/1`
+and any conformant client.
 """.
 -behaviour(livery_codec).
 
@@ -18,7 +21,7 @@ name() -> <<"deflate">>.
 
 -doc "One-shot zlib-wrapped DEFLATE of a whole body.".
 -spec compress(iodata()) -> iodata().
-compress(Data) -> zlib:compress(Data).
+compress(Data) -> livery_codec_zlib:compress(deflate, Data).
 
 -doc "Open a streaming deflate context.".
 -spec stream_init() -> zlib:zstream().

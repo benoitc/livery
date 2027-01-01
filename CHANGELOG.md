@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Livery now uses `h2` 0.24.0. Headers-only terminating HTTP/2
+  responses (`204`, `304`, `HEAD`, empty bodies, and `503` overload
+  refusals) are handed off asynchronously so overload shedding never
+  blocks the connection loop, while full responses with bodies stay
+  synchronous to preserve coalescing and backpressure; TLS HTTP/2
+  connections also batch socket reads (up to sixteen per refill) to cut
+  per-read TLS overhead.
 - One-shot `gzip` and `deflate` response compression now sizes the zlib
   sliding window (`windowBits` 11 to 14) and memory level to the body
   length for responses under 16 KiB (RFC 1950 section 2.2, RFC 1952),

@@ -20,9 +20,9 @@ handler. Each accepted connection runs `livery_conn_translator` inside
 Response emission goes through `livery:emit/3` and lands on the
 adapter callbacks (`send_headers/4`, `send_full/5`, `send_data/3`,
 `send_trailers/2`, `reset/2`), which call into
-`h2:send_response/4`, `h2:respond/5`, `h2:send_data/3,4`, and
-`h2:send_trailers/3`. `extended_connect` is reported as supported
-in `capabilities/1`.
+`h2:send_response/4`, `h2:respond/5`, `h2:respond_async/5`,
+`h2:send_data/3,4`, and `h2:send_trailers/3`. `extended_connect` is
+reported as supported in `capabilities/1`.
 """.
 
 -behaviour(livery_adapter).
@@ -145,23 +145,23 @@ stop(Listener) ->
 ) ->
     livery_adapter:send_result().
 send_headers({Conn, StreamId, _Alpn}, Status, Headers, Opts) ->
-    closed_guard(fun() ->
-        case maps:get(end_stream, Opts, false) of
-            true when Status >= 200 ->
-                %% Single HEADERS(END_STREAM) frame via h2:respond/5 so empty
-                %% responses (204, 304, HEAD, 503 overload) take one batched
-                %% call instead of send_response/4 + send_data(<<>>, true).
-                %% CONNECT streams automatically fall back inside h2:respond/5.
-                h2:respond(Conn, StreamId, Status, Headers, <<>>);
-            true ->
+    case maps:get(end_stream, Opts, false) of
+        true when Status >= 200 ->
+            %% Single HEADERS(END_STREAM) frame via h2:respond_async/5 so empty
+            %% responses (204, 304, HEAD, 503 overload) take one non-blocking
+            %% batched cast instead of send_response/4 + send_data(<<>>, true).
+            %% Oversized headers and CONNECT streams fall back inside h2.
+            h2:respond_async(Conn, StreamId, Status, Headers, <<>>);
+        true ->
+            closed_guard(fun() ->
                 case h2:send_response(Conn, StreamId, Status, Headers) of
                     ok -> h2:send_data(Conn, StreamId, <<>>, true);
                     Other -> Other
-                end;
-            false ->
-                h2:send_response(Conn, StreamId, Status, Headers)
-        end
-    end).
+                end
+            end);
+        false ->
+            closed_guard(fun() -> h2:send_response(Conn, StreamId, Status, Headers) end)
+    end.
 
 -spec send_data(stream(), iodata(), livery_adapter:send_opts()) ->
     livery_adapter:send_result().
@@ -170,8 +170,11 @@ send_data({Conn, StreamId, _Alpn}, IoData, Opts) ->
     closed_guard(fun() -> h2:send_data(Conn, StreamId, to_bin(IoData), EndStream) end).
 
 %% Coalesced full response: HEADERS + DATA in one h2 call (and one
-%% socket write). h2:respond/5 falls back to the granular path itself
-%% when it cannot coalesce (oversized headers/body).
+%% socket write). Keeps synchronous h2:respond/5 so send_buffer_full
+%% backpressure propagates to livery:emit/3 and multi-stream bursts
+%% coalesce cleanly inside h2 before exiting workers wake the translator.
+%% h2:respond/5 falls back to the granular path itself when it cannot
+%% coalesce (oversized headers/body or CONNECT streams).
 -spec send_full(
     stream(),
     100..599,

@@ -375,27 +375,10 @@ accept_ws({Conn, StreamId}, Req, HandlerMod, Opts) ->
         {ok, Info} ->
             {ExtHeaders, AcceptOpts} = livery_ws:deflate_opts(Info, Opts, AcceptOpts0),
             RespHeaders = drop_status(ws_h3_upgrade:response_headers(Info)) ++ ExtHeaders,
-            case quic_h3:send_response(Conn, StreamId, 200, RespHeaders) of
-                ok ->
-                    ok = hand_off(Conn, StreamId, Req),
-                    WsReq = #{
-                        method => <<"CONNECT">>,
-                        path => livery_req:path(Req),
-                        query => livery_req:query(Req),
-                        headers => livery_req:headers(Req),
-                        peer => h3_peer(Conn)
-                    },
-                    livery_ws:accept_session(
-                        livery_ws_h3,
-                        {Conn, StreamId},
-                        WsReq,
-                        HandlerMod,
-                        Opts,
-                        AcceptOpts
-                    );
-                Err ->
-                    {error, {send_response_failed, Err}}
-            end;
+            Handle = livery_ws_h3:new_handle(Conn, StreamId, RespHeaders),
+            livery_ws:accept_connect_session(
+                livery_ws_h3, Handle, Req, h3_peer(Conn), HandlerMod, Opts, AcceptOpts
+            );
         {error, Reason} ->
             {error, {bad_request, Reason}}
     end.

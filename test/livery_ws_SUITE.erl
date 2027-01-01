@@ -33,11 +33,13 @@
     h1_surfaces_peer/1,
     h1_idle_timeout_closes/1,
     h2_echo_text_frame/1,
+    h2_immediate_frame_after_200/1,
     h2_large_message_after_upgrade/1,
     h2_echoes_message_over_send_buffer/1,
     h2_rejects_plain_get/1,
     h2_surfaces_peer/1,
     h3_echo_text_frame/1,
+    h3_immediate_frame_after_200/1,
     h3_large_message_after_upgrade/1,
     h3_surfaces_peer/1,
     h1_echo_text_frame_ipv6/1,
@@ -69,11 +71,13 @@ all() ->
         h1_surfaces_peer,
         h1_idle_timeout_closes,
         h2_echo_text_frame,
+        h2_immediate_frame_after_200,
         h2_large_message_after_upgrade,
         h2_echoes_message_over_send_buffer,
         h2_rejects_plain_get,
         h2_surfaces_peer,
         h3_echo_text_frame,
+        h3_immediate_frame_after_200,
         h3_large_message_after_upgrade,
         h3_surfaces_peer,
         h1_compressed_echo,
@@ -122,6 +126,38 @@ init_per_testcase(TC, Config) when
         {port, h2:server_port(Listener)}
         | Config
     ];
+init_per_testcase(h2_immediate_frame_after_200, Config) ->
+    {CertFile, KeyFile} = livery_test_certs:paths(),
+    {ok, Listener} = livery_h2:start(#{
+        port => 0,
+        transport => ssl,
+        cert => CertFile,
+        key => KeyFile,
+        enable_connect_protocol => true,
+        stack => [],
+        handler => fun(Req) ->
+            livery_ws:upgrade(Req, livery_ws_echo_handler, #{silent_delay_ms => 50})
+        end
+    }),
+    [
+        {adapter, h2},
+        {listener, Listener},
+        {port, h2:server_port(Listener)}
+        | Config
+    ];
+init_per_testcase(h3_immediate_frame_after_200, Config) ->
+    {ok, Listener} = livery_h3:start(#{
+        port => 0,
+        cert => ?config(cert, Config),
+        key => ?config(key, Config),
+        settings => #{enable_connect_protocol => 1},
+        stack => [],
+        handler => fun(Req) ->
+            livery_ws:upgrade(Req, livery_ws_echo_handler, #{silent_delay_ms => 50})
+        end
+    }),
+    {ok, Port} = quic:get_server_port(Listener),
+    [{adapter, h3}, {listener, Listener}, {port, Port} | Config];
 init_per_testcase(h2_surfaces_peer, Config) ->
     {ok, Listener} = livery_h2:start(#{
         port => 0,
@@ -719,6 +755,73 @@ h2_echo_text_frame(Config) ->
         ?assertEqual({text, <<"over-h2">>}, Echo)
     after
         h2:close(Conn)
+    end.
+
+%% Regression: a client sending its first WebSocket frame immediately
+%% after receiving 200 (with no server greeting frame and a slow handler
+%% init/2) must never lose that frame between send_response and session
+%% stream-handler registration (RFC 8441).
+h2_immediate_frame_after_200(Config) ->
+    Port = ?config(port, Config),
+    {ok, Conn} = h2:connect("127.0.0.1", Port, #{
+        transport => ssl,
+        ssl_opts => [{verify, verify_none}, {server_name_indication, "localhost"}]
+    }),
+    try
+        {ok, StreamId} = h2:request(
+            Conn,
+            [
+                {<<":method">>, <<"CONNECT">>},
+                {<<":scheme">>, <<"https">>},
+                {<<":authority">>, <<"localhost">>},
+                {<<":path">>, <<"/ws">>},
+                {<<"sec-websocket-version">>, <<"13">>}
+            ],
+            #{protocol => <<"websocket">>}
+        ),
+        200 = wait_h2_status(Conn, StreamId),
+        Frame = iolist_to_binary(ws_frame:encode({text, <<"immediate-h2">>}, client)),
+        ok = h2:send_data(Conn, StreamId, Frame, false),
+        Parser0 = ws_frame:init_parser(#{role => client}),
+        {Echo, _} = recv_ws_frame(Conn, StreamId, Parser0),
+        ?assertEqual({text, <<"immediate-h2">>}, Echo)
+    after
+        h2:close(Conn)
+    end.
+
+%% Regression: same immediate-frame handoff check over HTTP/3 (RFC 9220).
+h3_immediate_frame_after_200(Config) ->
+    Port = ?config(port, Config),
+    {ok, Conn} = quic_h3:connect(
+        <<"localhost">>,
+        Port,
+        #{
+            verify => verify_none,
+            sync => true,
+            settings => #{enable_connect_protocol => 1}
+        }
+    ),
+    try
+        {ok, StreamId} = quic_h3:request(
+            Conn,
+            [
+                {<<":method">>, <<"CONNECT">>},
+                {<<":protocol">>, <<"websocket">>},
+                {<<":scheme">>, <<"https">>},
+                {<<":authority">>, <<"localhost">>},
+                {<<":path">>, <<"/ws">>},
+                {<<"sec-websocket-version">>, <<"13">>}
+            ],
+            #{end_stream => false}
+        ),
+        200 = wait_h3_status(Conn, StreamId),
+        Frame = iolist_to_binary(ws_frame:encode({text, <<"immediate-h3">>}, client)),
+        ok = quic_h3:send_data(Conn, StreamId, Frame, false),
+        Parser0 = ws_frame:init_parser(#{role => client}),
+        {Echo, _} = recv_ws_frame_h3(Conn, StreamId, Parser0),
+        ?assertEqual({text, <<"immediate-h3">>}, Echo)
+    after
+        catch quic_h3:close(Conn)
     end.
 
 %% The request stream runs under manual flow control until the upgrade;

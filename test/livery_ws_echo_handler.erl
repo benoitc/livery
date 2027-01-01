@@ -9,6 +9,9 @@
 
 -export([init/2, handle_in/2, handle_info/2, terminate/2]).
 
+init(_Req, #{silent_delay_ms := Ms}) ->
+    timer:sleep(Ms),
+    {ok, undefined};
 init(_Req, _Opts) ->
     {reply, [{text, <<"ready">>}], undefined}.
 

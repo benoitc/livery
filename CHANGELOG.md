@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- One-shot `gzip` and `deflate` response compression now sizes the zlib
+  sliding window (`windowBits` 11 to 14) and memory level to the body
+  length for responses under 16 KiB (RFC 1950 section 2.2, RFC 1952),
+  reducing per-request zlib memory and improving concurrent compression
+  throughput without changing compression output.
+
 ## [0.19.2] - 2027-01-01
 
 A maintenance and performance release: fixes a steady-state draining-queue

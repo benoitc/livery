@@ -445,3 +445,54 @@ header_rewriting_vary_etag_cl_trailers_test_() ->
             ?assertEqual(?JSON, zlib:gunzip(livery_test_adapter:body(Cap)))
         end}
     ].
+
+%%====================================================================
+%% Body-sized zlib windowBits / memLevel (RFC 1950 section 2.2, RFC 1952)
+%%====================================================================
+
+body_sized_window_boundaries_test_() ->
+    %% Boundary sizes for Size + 262 (zlib MIN_LOOKAHEAD) against
+    %% 2^11, 2^12, 2^13, 2^14, and full 2^15.
+    Cases = [
+        {0, 11},
+        {1, 11},
+        {1786, 11},
+        {1787, 12},
+        {3834, 12},
+        {3835, 13},
+        {7930, 13},
+        {7931, 14},
+        {16122, 14},
+        {16123, 15},
+        {32768, 15},
+        {65536, 15}
+    ],
+    [
+        {
+            lists:flatten(io_lib:format("size ~B uses windowBits ~B", [Size, ExpectedBits])),
+            fun() ->
+                Pattern = <<"{\"k\":\"value-1234567890\",\"n\":42},">>,
+                Raw = binary:part(
+                    binary:copy(Pattern, (Size div byte_size(Pattern)) + 2), 0, Size
+                ),
+                %% Gzip (RFC 1952 header magic + roundtrip)
+                Gz = iolist_to_binary(livery_codec_gzip:compress(Raw)),
+                ?assertMatch(<<16#1f, 16#8b, 8, _/binary>>, Gz),
+                ?assertEqual(Raw, zlib:gunzip(Gz)),
+                %% Deflate (RFC 1950 CMF byte encodes CINFO = windowBits - 8)
+                Df = iolist_to_binary(livery_codec_deflate:compress(Raw)),
+                <<CInfo:4, 8:4, _/binary>> = Df,
+                ?assertEqual(ExpectedBits, CInfo + 8),
+                ?assertEqual(Raw, zlib:uncompress(Df))
+            end
+        }
+     || {Size, ExpectedBits} <- Cases
+    ].
+
+body_sized_iolist_roundtrip_test() ->
+    Io = [<<"prefix-">>, [binary:copy(<<"abcde">>, 200), <<"-middle-">>], <<"suffix">>],
+    Expected = iolist_to_binary(Io),
+    Gz = iolist_to_binary(livery_codec_gzip:compress(Io)),
+    Df = iolist_to_binary(livery_codec_deflate:compress(Io)),
+    ?assertEqual(Expected, zlib:gunzip(Gz)),
+    ?assertEqual(Expected, zlib:uncompress(Df)).

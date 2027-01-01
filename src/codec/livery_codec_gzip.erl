@@ -2,9 +2,11 @@
 -moduledoc """
 Built-in `gzip` content-coding over OTP `zlib`.
 
-Emits RFC 1952 gzip framing (zlib WindowBits 31): one valid gzip member
-with the header written once and the CRC/ISIZE trailer at finish, so the
-streamed output decodes in any conformant client.
+Emits RFC 1952 gzip framing: one-shot compression sizes the zlib
+window (11..15 bits) and memory level to the body length via
+`livery_codec_zlib:compress/2`, while streaming uses a full 32 KiB
+window (WindowBits 31). Both produce standard gzip members that decode
+in any conformant client.
 """.
 -behaviour(livery_codec).
 
@@ -18,7 +20,7 @@ name() -> <<"gzip">>.
 
 -doc "One-shot gzip of a whole body.".
 -spec compress(iodata()) -> iodata().
-compress(Data) -> zlib:gzip(Data).
+compress(Data) -> livery_codec_zlib:compress(gzip, Data).
 
 -doc "Open a streaming gzip context.".
 -spec stream_init() -> zlib:zstream().

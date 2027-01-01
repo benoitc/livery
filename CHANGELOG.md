@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Livery now uses `h2` 0.23.0 and `quic` 3.6.1. `livery_h2` sends
+- Livery now uses `h2` 0.23.0 and `quic` 3.6.2. `livery_h2` sends
   receive flow-control credit and stream cancellations asynchronously
   via `h2:consume_async/3` and `h2:cancel_async/2,3`, and `livery_h3`
   enables `notify_peer_address => true` so it caches the peer address

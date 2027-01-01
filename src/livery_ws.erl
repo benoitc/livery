@@ -25,7 +25,7 @@ via `livery_ws_h3`).
 
 -include("livery.hrl").
 
--export([upgrade/3, accept_session/6, handshake_opts/1, deflate_opts/3]).
+-export([upgrade/3, accept_session/6, accept_connect_session/7, handshake_opts/1, deflate_opts/3]).
 
 -export_type([handler_module/0, handler_opts/0]).
 
@@ -199,6 +199,65 @@ deflate_opts(Info, Opts, AcceptOpts) when is_map(Opts) ->
     end;
 deflate_opts(_Info, _Opts, AcceptOpts) ->
     {[], AcceptOpts}.
+
+-doc """
+Start a WebSocket session over an extended-CONNECT stream (RFC 8441 /
+RFC 9220) after releasing the stream from the connection translator.
+
+`TransportMod` (`livery_ws_h2` or `livery_ws_h3`) emits the `200`
+response only after registering the session as the stream handler. If
+the session fails before `200` is sent, the error is unwrapped from
+`{session, _}` so `upgrade_result/1` answers `500` instead of leaving
+the stream unanswered.
+""".
+-spec accept_connect_session(
+    module(),
+    term(),
+    livery_req:req(),
+    {inet:ip_address(), inet:port_number()} | undefined,
+    handler_module(),
+    handler_opts(),
+    map()
+) -> {ok, pid()} | {error, term()}.
+accept_connect_session(TransportMod, Handle, Req, Peer, HandlerMod, Opts, AcceptOpts0) ->
+    ok = livery_translator:release(Req),
+    AcceptOpts = with_early_body(Req, AcceptOpts0),
+    WsReq = #{
+        method => <<"CONNECT">>,
+        path => livery_req:path(Req),
+        query => livery_req:query(Req),
+        headers => livery_req:headers(Req),
+        peer => Peer
+    },
+    case accept_session(TransportMod, Handle, WsReq, HandlerMod, Opts, AcceptOpts) of
+        {ok, Pid} ->
+            {ok, Pid};
+        {error, {session, Reason}} = Err ->
+            case TransportMod:handshake_sent(Handle) of
+                true -> Err;
+                false -> {error, {ws_session_failed, Reason}}
+            end
+    end.
+
+-spec with_early_body(livery_req:req(), map()) -> map().
+with_early_body(#livery_req{disc_ref = Ref}, AcceptOpts) when is_reference(Ref) ->
+    case drain_body_chunks(Ref, []) of
+        <<>> -> AcceptOpts;
+        Bin -> AcceptOpts#{initial_data => Bin}
+    end;
+with_early_body(_Req, AcceptOpts) ->
+    AcceptOpts.
+
+-spec drain_body_chunks(reference(), [binary()]) -> binary().
+drain_body_chunks(Ref, Acc) ->
+    receive
+        {livery_body, Ref, {data, Chunk}} ->
+            drain_body_chunks(Ref, [Chunk | Acc]);
+        {livery_body, Ref, {data_eof, Chunk}} ->
+            drain_body_chunks(Ref, [Chunk | Acc])
+    after 0 ->
+        iolist_to_binary(lists:reverse(Acc))
+    end.
 
 -spec format_reason(term()) -> iodata().
 format_reason(B) when is_binary(B) -> B;

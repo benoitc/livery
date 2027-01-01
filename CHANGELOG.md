@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.2] - 2027-01-01
+
+A maintenance and performance release: fixes a steady-state draining-queue
+leak on long-lived HTTP/3 connections with custom owners, moves to `h2`
+0.23.0, `quic` 3.6.2, `webtransport` 0.5.19, and `hackney` 4.15.3, sends
+HTTP/2 flow-control credit and stream cancellations asynchronously,
+coalesces terminating HTTP/2 header responses, tracks HTTP/3 peer
+migration via pushed events without per-request `peername/1` calls, and
+checks admission before building request values on multiplexed
+connections. Public APIs and behaviour are unchanged.
+
 ### Fixed
 
 - Long-lived HTTP/3 connections using a custom `connection_handler`
@@ -17,13 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Livery now uses `h2` 0.23.0 and `quic` 3.6.2. `livery_h2` sends
-  receive flow-control credit and stream cancellations asynchronously
-  via `h2:consume_async/3` and `h2:cancel_async/2,3`, and `livery_h3`
-  enables `notify_peer_address => true` so it caches the peer address
-  per connection and updates it on `{peer_address_changed, Old, New}`
-  events (RFC 9000 section 9) without a per-request
-  `quic_connection:peername/1` call.
+- Livery now uses `h2` 0.23.0, `quic` 3.6.2, `webtransport` 0.5.19, and
+  `hackney` 4.15.3. `livery_h2` sends receive flow-control credit and
+  stream cancellations asynchronously via `h2:consume_async/3` and
+  `h2:cancel_async/2,3`, and `livery_h3` enables `notify_peer_address =>
+  true` so it caches the peer address per connection and updates it on
+  `{peer_address_changed, Old, New}` events (RFC 9000 section 9) without
+  a per-request `quic_connection:peername/1` call.
 - HTTP/2 responses that end on headers (`204`, `304`, `HEAD`, empty
   bodies, and `503` overload refusals) now coalesce through
   `h2:respond/5` in a single batched call instead of `send_response/4`

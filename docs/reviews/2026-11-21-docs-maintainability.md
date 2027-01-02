@@ -4,6 +4,33 @@ Review of `main` at 96be7aa (after 0.14.1, with #122 and #123 merged; #124
 open), made on 2026-11-21 before the next release. It is the first review
 of Livery; the next one updates this file. Nothing in `src/` was changed.
 
+## Update before 0.19.5
+
+Rechecked on 2027-01-02 on top of `v0.19.4` (covering `0.19.1` through
+`0.19.5`: H2/H3 WebSocket upgrade ordering, `h2` 0.24.0, body-sized
+one-shot `zlib` windows, and wire bumps to `quic` 3.7.1, `webtransport`
+0.5.21, and `hackney` 4.15.5). Still 100 modules, 55 guides, and 18
+concept and contributor pages, all reachable from the docs index and
+the sidebar.
+
+Docs updated to stay aligned with the implementation:
+
+- `docs/guides/serve-websockets.md`: notes that over HTTP/2 and HTTP/3
+  the `200` upgrade response is sent only after the session owns the
+  stream, while keeping the same `{stop, Reason, State}` refusal
+  semantics.
+- `docs/guides/serve-webtransport.md`: notes HTTP/3 datagram drop and
+  new-stream backpressure behaviour when connection events arrive
+  faster than they are processed.
+
+All Erlang snippets and `livery_*` references pass `livery_docs_SUITE`,
+and `rebar3 ex_doc` builds cleanly.
+
+No new finding. Still open, unchanged: the two items in
+`docs/features.md` and item 2 from the 0.17.2 update.
+
+Recommendation for this release: nothing blocks 0.19.5.
+
 ## Update before 0.19.0
 
 Rechecked on 2026-12-30 on `main` at cfe1b03 (#138, per-connection H2/H3

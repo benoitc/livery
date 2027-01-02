@@ -60,6 +60,9 @@ handle_datagram(Data, State) ->
   listener (it is, unless you narrow `versions` in `ssl_opts`).
 - If opening a stream fails because the peer allows no more, your
   handler's `handle_stream_credit/2` is called once it can try again.
+- Over H3, when events arrive faster than the connection processes them,
+  excess datagrams are dropped and the peer gets no new streams until
+  the backlog clears (already open streams are not affected).
 - See `livery_wt_SUITE` for a full echo example over H3, with a
   bidirectional stream and datagrams.
 

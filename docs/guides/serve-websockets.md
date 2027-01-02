@@ -88,10 +88,13 @@ chat(Req) ->
     end.
 ```
 
-`init/2` runs after the handshake response is sent. Returning
-`{stop, Reason, State}` from it closes the stream, and `terminate/2`
-receives `Reason` and `State`. Return the three-element tuple:
-`{stop, Reason}` is refused as a bad return value.
+Returning `{stop, Reason, State}` from `init/2` finishes the upgrade
+handshake (sending `101` on HTTP/1.1 or `200` on HTTP/2 and HTTP/3) and
+closes the stream immediately, and `terminate/2` receives `Reason` and
+`State`. Return the three-element tuple: `{stop, Reason}` is refused as
+a bad return value. On HTTP/2 and HTTP/3 the `200` response goes out
+only after the session owns the stream, so frames the client sends
+immediately after `200` are never dropped.
 
 ## Close a connection
 

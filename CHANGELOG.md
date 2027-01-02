@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.5] - 2027-01-02
+
+A maintenance release updating `quic` to 3.7.1, `webtransport` to
+0.5.21, and `hackney` to 4.15.5, along with small WebSocket and
+WebTransport guide updates. Public APIs and behaviour are unchanged.
+
+### Changed
+
+- Livery now uses `quic` 3.7.1, `webtransport` 0.5.21, and `hackney`
+  4.15.5. If you also use `quic` for Erlang distribution in the same
+  node, a cluster on `quic` 3.6.2 or earlier can now perform a rolling
+  upgrade one node at a time by setting `handshake_framing` to
+  `legacy_compat` instead of upgrading all nodes together, and default
+  `framed` mode rejects an unframed `<= 3.6.2` peer right away instead
+  of timing out.
+
 ## [0.19.4] - 2027-01-01
 
 A maintenance release updating `quic` to 3.7.0, `webtransport` to
